@@ -86,18 +86,6 @@ func (s *Syncer) Sync(ctx context.Context) (*SyncResult, error) {
 		s.logger.Warn("could not check table rows, proceeding with synchronization", "error", err)
 	}
 
-	if isComplete && hasData {
-		count, _ := s.GetTotalRows(ctx)
-		s.logger.Info("SQLite media table is already populated and synchronized; skipping full migration",
-			"existing_records", count,
-		)
-		return &SyncResult{
-			Skipped:       true,
-			TotalInserted: count,
-			Duration:      time.Since(start),
-		}, nil
-	}
-
 	if s.mediaRepo == nil {
 		return &SyncResult{
 			Skipped:       true,
@@ -106,7 +94,7 @@ func (s *Syncer) Sync(ctx context.Context) (*SyncResult, error) {
 		}, nil
 	}
 
-	// 2. Query upfront shard counts
+	// 2. Query upfront shard counts (~10ms metadata estimate)
 	shardCounts, totalExpected, err := s.mediaRepo.GetShardCounts(ctx)
 	if err != nil {
 		s.logger.Warn("could not determine shard counts upfront, proceeding with sync", "error", err)
@@ -124,18 +112,14 @@ func (s *Syncer) Sync(ctx context.Context) (*SyncResult, error) {
 		s.logger.Info(fmt.Sprintf("  • Cluster [%s]: ~%d files available", sc.Label, sc.Count))
 	}
 
-	// Check if SQLite already contains all expected records from a previous run
-	// Check if SQLite already contains expected records from a previous run (95% threshold)
 	existingRows, _ := s.GetTotalRows(ctx)
-	if existingRows > 0 && totalExpected > 0 && existingRows >= int64(float64(totalExpected)*0.95) {
-		s.logger.Info("SQLite media table already contains expected records; marking complete",
+
+	// Skip only when SQLite actually matches or exceeds MongoDB's count (never drop missing 5%!)
+	if isComplete && hasData && (totalExpected == 0 || existingRows >= totalExpected) {
+		s.logger.Info("SQLite media table is up-to-date with MongoDB; skipping migration",
 			"existing_records", existingRows,
 			"expected_records", totalExpected,
 		)
-		_ = s.ensureIndexes(ctx)
-		_ = s.setSyncMetadata(ctx, "is_complete", "true")
-		_ = s.setSyncMetadata(ctx, "last_sync_count", fmt.Sprintf("%d", existingRows))
-		_ = s.setSyncMetadata(ctx, "last_sync_time", time.Now().UTC().Format(time.RFC3339))
 		return &SyncResult{
 			Skipped:       true,
 			TotalInserted: existingRows,
@@ -143,8 +127,35 @@ func (s *Syncer) Sync(ctx context.Context) (*SyncResult, error) {
 		}, nil
 	}
 
+	// 2b. Fast incremental delta sync when SQLite is mostly populated (missing recent documents)
+	if hasData && existingRows > 0 && totalExpected > existingRows {
+		missing := totalExpected - existingRows
+		if missing <= 20000 && existingRows >= int64(float64(totalExpected)*0.85) {
+			if deltaSaved, deltaErr := s.syncIncrementalDelta(ctx); deltaErr == nil {
+				newTotal, _ := s.GetTotalRows(ctx)
+				if deltaSaved > 0 || missing <= 50 || newTotal >= totalExpected {
+					s.logger.Info("⚡ Incremental delta sync brought SQLite up to date",
+						"delta_synced", deltaSaved,
+						"existing_records", newTotal,
+						"expected_records", totalExpected,
+					)
+					_ = s.ensureIndexes(ctx)
+					_ = s.setSyncMetadata(ctx, "is_complete", "true")
+					_ = s.setSyncMetadata(ctx, "last_sync_count", fmt.Sprintf("%d", newTotal))
+					_ = s.setSyncMetadata(ctx, "last_sync_time", time.Now().UTC().Format(time.RFC3339))
+					return &SyncResult{
+						TotalInserted: newTotal,
+						Duration:      time.Since(start),
+					}, nil
+				}
+			} else {
+				s.logger.Warn("incremental delta sync failed, falling back to full idempotent sync", "error", deltaErr)
+			}
+		}
+	}
+
 	if existingRows > 0 {
-		s.logger.Info(fmt.Sprintf("⚡ Resuming media migration: %d / %d files already cached in SQLite, streaming remaining...", existingRows, totalExpected))
+		s.logger.Info(fmt.Sprintf("⚡ Syncing MongoDB -> SQLite: %d / %d cached locally, reconciling remaining...", existingRows, totalExpected))
 	} else {
 		// Only drop secondary indexes for a completely blank database to avoid massive index rebuilds on existing data
 		s.logger.Info("fresh database detected: optimizing SQLite for initial bulk ingestion...")
@@ -186,8 +197,8 @@ func (s *Syncer) Sync(ctx context.Context) (*SyncResult, error) {
 		batchSize = 5000
 	}
 
-	// High-throughput streaming buffer
-	batchChan := make(chan shardBatch, 30)
+	// Controlled streaming buffer to keep startup peak RAM bounded inside 512MiB limit
+	batchChan := make(chan shardBatch, 4)
 	errChan := make(chan error, len(shards))
 	var wg sync.WaitGroup
 
@@ -391,6 +402,20 @@ func (s *Syncer) dropSecondaryIndexes(ctx context.Context) error {
 }
 
 func (s *Syncer) ensureIndexes(ctx context.Context) error {
+	var ftsSQL string
+	if err := s.dbManager.DB().QueryRowContext(ctx, "SELECT sql FROM sqlite_master WHERE type='table' AND name='media_fts';").Scan(&ftsSQL); err == nil {
+		if ftsSQL != "" && !strings.Contains(strings.ToLower(ftsSQL), "caption") {
+			for _, dropQ := range []string{
+				"DROP TRIGGER IF EXISTS media_ai;",
+				"DROP TRIGGER IF EXISTS media_ad;",
+				"DROP TRIGGER IF EXISTS media_au;",
+				"DROP TABLE IF EXISTS media_fts;",
+			} {
+				_, _ = s.dbManager.DB().ExecContext(ctx, dropQ)
+			}
+		}
+	}
+
 	queries := []string{
 		"DROP INDEX IF EXISTS idx_date_saved;",
 		"DROP INDEX IF EXISTS idx_media_file_name;",
@@ -398,19 +423,20 @@ func (s *Syncer) ensureIndexes(ctx context.Context) error {
 		"CREATE INDEX IF NOT EXISTS idx_media_name_size ON media (file_name, file_size);",
 		`CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
 			file_name,
+			caption,
 			content='media',
 			content_rowid='rowid',
 			tokenize='trigram'
 		);`,
 		`CREATE TRIGGER IF NOT EXISTS media_ai AFTER INSERT ON media BEGIN
-			INSERT INTO media_fts(rowid, file_name) VALUES (new.rowid, new.file_name);
+			INSERT INTO media_fts(rowid, file_name, caption) VALUES (new.rowid, new.file_name, COALESCE(new.caption, ''));
 		END;`,
 		`CREATE TRIGGER IF NOT EXISTS media_ad AFTER DELETE ON media BEGIN
-			INSERT INTO media_fts(media_fts, rowid, file_name) VALUES('delete', old.rowid, old.file_name);
+			INSERT INTO media_fts(media_fts, rowid, file_name, caption) VALUES('delete', old.rowid, old.file_name, COALESCE(old.caption, ''));
 		END;`,
 		`CREATE TRIGGER IF NOT EXISTS media_au AFTER UPDATE ON media BEGIN
-			INSERT INTO media_fts(media_fts, rowid, file_name) VALUES('delete', old.rowid, old.file_name);
-			INSERT INTO media_fts(rowid, file_name) VALUES (new.rowid, new.file_name);
+			INSERT INTO media_fts(media_fts, rowid, file_name, caption) VALUES('delete', old.rowid, old.file_name, COALESCE(old.caption, ''));
+			INSERT INTO media_fts(rowid, file_name, caption) VALUES (new.rowid, new.file_name, COALESCE(new.caption, ''));
 		END;`,
 	}
 	for _, q := range queries {
@@ -509,4 +535,45 @@ func (s *Syncer) setSyncMetadata(ctx context.Context, key, value string) error {
 		)
 		return err
 	})
+}
+
+func (s *Syncer) syncIncrementalDelta(ctx context.Context) (int64, error) {
+	if s.mediaRepo == nil || s.dbManager == nil || s.dbManager.DB() == nil {
+		return 0, nil
+	}
+
+	since := time.Now().UTC().Add(-24 * time.Hour)
+	var maxSaved sql.NullTime
+	if err := s.dbManager.DB().QueryRowContext(ctx, "SELECT MAX(date_saved) FROM media;").Scan(&maxSaved); err == nil && maxSaved.Valid && !maxSaved.Time.IsZero() {
+		since = maxSaved.Time.UTC().Add(-15 * time.Minute)
+	}
+
+	var syncMetaStr string
+	if err := s.dbManager.DB().QueryRowContext(ctx, "SELECT value FROM sync_metadata WHERE key = 'last_sync_time';").Scan(&syncMetaStr); err == nil && syncMetaStr != "" {
+		if t, parseErr := time.Parse(time.RFC3339, syncMetaStr); parseErr == nil {
+			cand := t.UTC().Add(-15 * time.Minute)
+			if cand.Before(since) {
+				since = cand
+			}
+		}
+	}
+
+	batchSize := s.batchSize
+	if batchSize <= 0 || batchSize > 2000 {
+		batchSize = 2000
+	}
+
+	shards := s.mediaRepo.Shards()
+	var totalStreamed int64
+	for idx := range shards {
+		streamed, err := s.mediaRepo.StreamShardBatchesSince(ctx, idx, since, batchSize, func(batch []mongodb.MediaDoc) error {
+			return s.commitBatch(ctx, "", batch)
+		})
+		totalStreamed += streamed
+		if err != nil {
+			return totalStreamed, err
+		}
+	}
+
+	return totalStreamed, nil
 }

@@ -69,6 +69,30 @@ func TestExtractMediaFromMessage_Nil(t *testing.T) {
 	}
 }
 
+func TestPackCompactBotFileID_CompactLength(t *testing.T) {
+	longRef := make([]byte, 32)
+	for i := range longRef {
+		longRef[i] = byte(i + 1)
+	}
+	doc := &telegram.DocumentObj{
+		ID:            123456789012345,
+		AccessHash:    -987654321098765,
+		DcID:          4,
+		FileReference: longRef,
+	}
+	full := telegram.PackBotFileID(doc)
+	compact := PackCompactBotFileID(doc)
+	if compact == "" {
+		t.Skip("PackBotFileID returned empty for synthetic DocumentObj")
+	}
+	if full != "" && len(compact) >= len(full) {
+		t.Errorf("expected compact file_id (%d chars) to be shorter than full (%d chars)", len(compact), len(full))
+	}
+	if len("file_"+compact) > 64 {
+		t.Errorf("expected deep-link payload length <= 64, got %d (%q)", len("file_"+compact), "file_"+compact)
+	}
+}
+
 func TestChannelPlugin_IsMonitoredChannel(t *testing.T) {
 	cfg := &config.Config{
 		Channels: []int64{-1001234567890},

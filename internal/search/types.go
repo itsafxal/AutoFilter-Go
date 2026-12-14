@@ -32,6 +32,8 @@ type SearchResult struct {
 	RequestedLanguage  string           `json:"requested_language,omitempty"`
 	LanguageMatched    bool             `json:"language_matched,omitempty"`
 	AvailableLanguages []string         `json:"available_languages,omitempty"`
+	CorrectedFrom      string           `json:"corrected_from,omitempty"`
+	MatchTier          string           `json:"match_tier,omitempty"`
 }
 
 // CanonicalMovie represents a unique movie or series entity grouping one or more media files.

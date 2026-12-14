@@ -12,9 +12,14 @@ import (
 
 	"github.com/amarnathcjd/gogram/telegram"
 	"github.com/itsafxal/AutoFilter-Go/internal/autodelete"
+	"github.com/itsafxal/AutoFilter-Go/internal/cache"
+	"github.com/itsafxal/AutoFilter-Go/internal/delivery"
 	"github.com/itsafxal/AutoFilter-Go/internal/plugins"
 	"github.com/itsafxal/AutoFilter-Go/internal/search"
+	"github.com/itsafxal/AutoFilter-Go/internal/settings"
 )
+
+var reCustomEmojiTag = regexp.MustCompile(`(?i)</?emoji[^>]*>`)
 
 const (
 	maxFilesPerPage = 8
@@ -53,19 +58,33 @@ type searchSession struct {
 	UpdatedAt   time.Time
 }
 
+const (
+	maxCachedSessions = 3000
+	sessionTTL        = 30 * time.Minute
+)
+
 // Plugin implements the Auto-Filter Search Engine plugin.
 type Plugin struct {
 	appCtx   *plugins.AppContext
-	sessions map[string]*searchSession
-	sessMu   sync.RWMutex
+	sessions *cache.Cache[string, *searchSession]
+	sessMu   sync.Mutex
 }
 
 // New creates a new autofilter plugin.
 func New(appCtx *plugins.AppContext) *Plugin {
 	return &Plugin{
 		appCtx:   appCtx,
-		sessions: make(map[string]*searchSession),
+		sessions: cache.New[string, *searchSession](maxCachedSessions, sessionTTL),
 	}
+}
+
+func (p *Plugin) ensureSessionCache() *cache.Cache[string, *searchSession] {
+	p.sessMu.Lock()
+	defer p.sessMu.Unlock()
+	if p.sessions == nil {
+		p.sessions = cache.New[string, *searchSession](maxCachedSessions, sessionTTL)
+	}
+	return p.sessions
 }
 
 // Name returns the unique plugin name.
@@ -223,6 +242,30 @@ func (p *Plugin) ExecuteSearch(m *telegram.NewMessage, rawQuery string) error {
 		return nil
 	}
 
+	// Runtime settings enforcement (Global AutoFilter ON/OFF, Repair Mode, Per-Group Settings)
+	isAdmin := p.appCtx.Config != nil && p.appCtx.Config.IsAdmin(userID)
+	allowSpellCheck := true
+	allowAutoDelete := true
+	if p.appCtx.Settings != nil {
+		if !p.appCtx.Settings.IsGlobalAutoFilterEnabled() && !isAdmin {
+			return nil
+		}
+		if p.appCtx.Settings.IsRepairMode() && !isAdmin {
+			_, _ = m.Reply("🔧 <b>Bot is currently in repair mode. Please try again later.</b>", &telegram.SendOptions{
+				ParseMode: "html",
+			})
+			return nil
+		}
+		gs := p.appCtx.Settings.GetGroupSettings(context.Background(), m.ChatID())
+		if gs != nil {
+			if !gs.AutoFilter && !isAdmin {
+				return nil
+			}
+			allowSpellCheck = gs.SpellCheck
+			allowAutoDelete = gs.AutoDelete
+		}
+	}
+
 	if p.appCtx.Logger != nil {
 		p.appCtx.Logger.Info("handling movie search query",
 			"query", query,
@@ -247,28 +290,54 @@ func (p *Plugin) ExecuteSearch(m *telegram.NewMessage, rawQuery string) error {
 
 	// If results found, display interactive file list
 	if len(result.Files) > 0 {
+		sessionQuery := query
+		if result.CorrectedFrom != "" && strings.TrimSpace(result.Query) != "" {
+			sessionQuery = result.Query
+		}
 		p.saveSession(searchKey, &searchSession{
-			Query:       query,
+			Query:       sessionQuery,
 			UserID:      userID,
 			UserMention: userMention,
 			ChatID:      m.ChatID(),
 			UpdatedAt:   time.Now(),
 		})
 
-		botName := p.getBotName(m.Client)
-		text := p.formatResultText(userMention, query, result.Page, result.TotalPages, result.Total, botName)
-		kb := p.buildResultKeyboard(result.Files, searchKey, result.Page, result.TotalPages, false)
+		text, kb := p.renderResultForChat(m.ChatID(), m.Client, userMention, sessionQuery, result, searchKey, false, false)
 
 		replyMsg, replyErr := m.Reply(text, &telegram.SendOptions{
 			ParseMode:   "html",
 			ReplyMarkup: kb,
 		})
+		if replyErr != nil && strings.Contains(replyErr.Error(), "missing from cache") {
+			plugins.RefreshPeerCache(m)
+			replyMsg, replyErr = m.Reply(text, &telegram.SendOptions{
+				ParseMode:   "html",
+				ReplyMarkup: kb,
+			})
+		}
 		if replyErr != nil && m.Client != nil && m.Peer != nil {
 			replyMsg, replyErr = m.Client.SendMessage(m.Peer, text, &telegram.SendOptions{
 				ParseMode:   "html",
 				ReplyMarkup: kb,
 				ReplyID:     m.ID,
 			})
+		}
+		if replyErr != nil && !isIgnorableChatError(replyErr) {
+			plainText, plainKB := p.renderResultForChat(m.ChatID(), m.Client, userMention, sessionQuery, result, searchKey, false, true)
+			if p.appCtx.Logger != nil {
+				p.appCtx.Logger.Warn("search results send failed, retrying with plain formatting fallback", "query", query, "error", replyErr)
+			}
+			replyMsg, replyErr = m.Reply(plainText, &telegram.SendOptions{
+				ParseMode:   "html",
+				ReplyMarkup: plainKB,
+			})
+			if replyErr != nil && m.Client != nil && m.Peer != nil {
+				replyMsg, replyErr = m.Client.SendMessage(m.Peer, plainText, &telegram.SendOptions{
+					ParseMode:   "html",
+					ReplyMarkup: plainKB,
+					ReplyID:     m.ID,
+				})
+			}
 		}
 		if replyErr != nil {
 			if isIgnorableChatError(replyErr) {
@@ -289,14 +358,18 @@ func (p *Plugin) ExecuteSearch(m *telegram.NewMessage, rawQuery string) error {
 				"total_ms", time.Since(startSearch).Milliseconds(),
 			)
 		}
-		if replyMsg != nil && p.appCtx != nil && p.appCtx.AutoDelete != nil {
+		if allowAutoDelete && replyMsg != nil && p.appCtx != nil && p.appCtx.AutoDelete != nil {
 			_ = p.appCtx.AutoDelete.ScheduleFilterDelete(replyMsg.ChatID(), replyMsg.ID)
 		}
 		return nil
 	}
 
-	// If no results, try to fetch spelling suggestions
-	suggestions, sugErr := p.appCtx.Search.GetSuggestions(context.Background(), query, 6)
+	// If no results, try to fetch spelling suggestions (when SpellCheck enabled for this chat)
+	var suggestions []string
+	var sugErr error
+	if allowSpellCheck {
+		suggestions, sugErr = p.appCtx.Search.GetSuggestions(context.Background(), query, 6)
+	}
 	if sugErr == nil && len(suggestions) > 0 {
 		p.saveSession(searchKey, &searchSession{
 			Query:       query,
@@ -340,7 +413,7 @@ func (p *Plugin) ExecuteSearch(m *telegram.NewMessage, rawQuery string) error {
 				"total_ms", time.Since(startSearch).Milliseconds(),
 			)
 		}
-		if replyMsg != nil && p.appCtx != nil && p.appCtx.AutoDelete != nil {
+		if allowAutoDelete && replyMsg != nil && p.appCtx != nil && p.appCtx.AutoDelete != nil {
 			_ = p.appCtx.AutoDelete.ScheduleFilterDelete(replyMsg.ChatID(), replyMsg.ID)
 		}
 		return nil
@@ -378,7 +451,7 @@ func (p *Plugin) ExecuteSearch(m *telegram.NewMessage, rawQuery string) error {
 			"total_ms", time.Since(startSearch).Milliseconds(),
 		)
 	}
-	if replyMsg != nil && p.appCtx != nil && p.appCtx.AutoDelete != nil {
+	if allowAutoDelete && replyMsg != nil && p.appCtx != nil && p.appCtx.AutoDelete != nil {
 		_ = p.appCtx.AutoDelete.ScheduleFilterDelete(replyMsg.ChatID(), replyMsg.ID)
 	}
 	return nil
@@ -397,21 +470,19 @@ func isIgnorableChatError(err error) bool {
 		strings.Contains(msg, "PEER_ID_INVALID")
 }
 
-// messageHasLink returns true if the message contains a URL/link, either detected via
-// Telegram message entities (MessageEntityURL, MessageEntityTextURL) or by regex scanning the text.
+// messageHasLink returns true if the message contains an explicit hyperlink entity (MessageEntityTextURL)
+// or a genuine web/Telegram URL matched by urlRegex.
+// Note: Telegram sometimes auto-tags dotted movie titles (e.g. "Mr.Robot", "K.G.F", "Dr.ishyam") as
+// MessageEntityURL, so we do NOT blindly block bare MessageEntityURL without a valid link pattern.
 func messageHasLink(m *telegram.NewMessage) bool {
 	if m == nil || m.Message == nil {
 		return false
 	}
-	// Check Telegram message entities for URL types
 	for _, entity := range m.Message.Entities {
-		switch entity.(type) {
-		case *telegram.MessageEntityURL,
-			*telegram.MessageEntityTextURL:
+		if _, ok := entity.(*telegram.MessageEntityTextURL); ok {
 			return true
 		}
 	}
-	// Also check plain text for URL patterns
 	if urlRegex.MatchString(m.Message.Message) {
 		return true
 	}
@@ -485,12 +556,10 @@ func (p *Plugin) HandlePaginationCallback(cb *telegram.CallbackQuery) error {
 		return nil
 	}
 
-	botName := p.getBotName(cb.Client)
 	displayQuery := p.getDisplayQuery(sess)
 	userMention := p.getUserMentionForSession(sess, cb.Sender)
-	text := p.formatResultText(userMention, displayQuery, result.Page, result.TotalPages, result.Total, botName)
 	hasFilter := sess.Language != "" || sess.Quality != ""
-	kb := p.buildResultKeyboard(result.Files, searchKey, result.Page, result.TotalPages, hasFilter)
+	text, kb := p.renderResultForChat(sess.ChatID, cb.Client, userMention, displayQuery, result, searchKey, hasFilter, false)
 
 	_, editErr := cb.Edit(text, &telegram.SendOptions{
 		ParseMode:   "html",
@@ -563,10 +632,8 @@ func (p *Plugin) HandleSpellCheckCallback(cb *telegram.CallbackQuery) error {
 		return nil
 	}
 
-	botName := p.getBotName(cb.Client)
 	userMention := p.getUserMentionForSession(sess, cb.Sender)
-	text := p.formatResultText(userMention, selectedQuery, result.Page, result.TotalPages, result.Total, botName)
-	kb := p.buildResultKeyboard(result.Files, searchKey, result.Page, result.TotalPages, false)
+	text, kb := p.renderResultForChat(sess.ChatID, cb.Client, userMention, selectedQuery, result, searchKey, false, false)
 
 	_, editErr := cb.Edit(text, &telegram.SendOptions{
 		ParseMode:   "html",
@@ -703,11 +770,9 @@ func (p *Plugin) HandleFilterLanguageCallback(cb *telegram.CallbackQuery) error 
 	sess.UpdatedAt = time.Now()
 	p.saveSession(searchKey, sess)
 
-	botName := p.getBotName(cb.Client)
 	displayQuery := p.getDisplayQuery(sess)
 	userMention := p.getUserMentionForSession(sess, cb.Sender)
-	text := p.formatResultText(userMention, displayQuery, result.Page, result.TotalPages, result.Total, botName)
-	kb := p.buildResultKeyboard(result.Files, searchKey, result.Page, result.TotalPages, true)
+	text, kb := p.renderResultForChat(sess.ChatID, cb.Client, userMention, displayQuery, result, searchKey, true, false)
 
 	_, editErr := cb.Edit(text, &telegram.SendOptions{
 		ParseMode:   "html",
@@ -844,11 +909,9 @@ func (p *Plugin) HandleFilterQualityCallback(cb *telegram.CallbackQuery) error {
 	sess.UpdatedAt = time.Now()
 	p.saveSession(searchKey, sess)
 
-	botName := p.getBotName(cb.Client)
 	displayQuery := p.getDisplayQuery(sess)
 	userMention := p.getUserMentionForSession(sess, cb.Sender)
-	text := p.formatResultText(userMention, displayQuery, result.Page, result.TotalPages, result.Total, botName)
-	kb := p.buildResultKeyboard(result.Files, searchKey, result.Page, result.TotalPages, true)
+	text, kb := p.renderResultForChat(sess.ChatID, cb.Client, userMention, displayQuery, result, searchKey, true, false)
 
 	_, editErr := cb.Edit(text, &telegram.SendOptions{
 		ParseMode:   "html",
@@ -924,12 +987,10 @@ func (p *Plugin) HandleBackToFilesCallback(cb *telegram.CallbackQuery) error {
 		return nil
 	}
 
-	botName := p.getBotName(cb.Client)
 	displayQuery := p.getDisplayQuery(sess)
 	userMention := p.getUserMentionForSession(sess, cb.Sender)
 	hasFilter := sess.Language != "" || sess.Quality != ""
-	text := p.formatResultText(userMention, displayQuery, result.Page, result.TotalPages, result.Total, botName)
-	kb := p.buildResultKeyboard(result.Files, searchKey, result.Page, result.TotalPages, hasFilter)
+	text, kb := p.renderResultForChat(sess.ChatID, cb.Client, userMention, displayQuery, result, searchKey, hasFilter, false)
 
 	_, editErr := cb.Edit(text, &telegram.SendOptions{
 		ParseMode:   "html",
@@ -998,10 +1059,8 @@ func (p *Plugin) HandleBackToAllFilesCallback(cb *telegram.CallbackQuery) error 
 		return nil
 	}
 
-	botName := p.getBotName(cb.Client)
 	userMention := p.getUserMentionForSession(sess, cb.Sender)
-	text := p.formatResultText(userMention, sess.Query, result.Page, result.TotalPages, result.Total, botName)
-	kb := p.buildResultKeyboard(result.Files, searchKey, result.Page, result.TotalPages, false)
+	text, kb := p.renderResultForChat(sess.ChatID, cb.Client, userMention, sess.Query, result, searchKey, false, false)
 
 	_, editErr := cb.Edit(text, &telegram.SendOptions{
 		ParseMode:   "html",
@@ -1046,8 +1105,9 @@ var (
 	reBrackets     = regexp.MustCompile(`\[[^\]]*\]|\([^\)]*\)|\{[^\}]*\}`)
 	reCleanChars   = regexp.MustCompile(`[._]+`)
 	reYearFind     = regexp.MustCompile(`\b(19\d\d|20\d\d)\b`)
-	// urlRegex detects http/https URLs and www-prefixed domain patterns in message text.
-	urlRegex = regexp.MustCompile(`(?i)https?://[^\s]+|(?:^|\s)www\.[^\s]+`)
+	// urlRegex detects genuine HTTP/HTTPS, www, Telegram links, or explicit web domain spam URLs
+	// while avoiding false positives on dotted movie titles like "Mr.Robot" or "K.G.F".
+	urlRegex = regexp.MustCompile(`(?i)https?://[^\s]+|(?:^|\s)www\.[^\s]+|(?:^|\s)(?:t\.me|telegram\.me|telegram\.dog)/[^\s]+|(?:^|\s)[a-zA-Z0-9-]+\.(?:com|net|org|xyz|club|shop|site|top|link|cfd|live|online|store|buzz|click)(?:/[^\s]*)?(?:\s|$)`)
 )
 
 func canonicalLanguage(raw string) string {
@@ -1462,10 +1522,14 @@ func (p *Plugin) buildNextButton(searchKey string, nextOffset int) *telegram.Key
 }
 
 func (p *Plugin) buildResultKeyboard(files []search.MediaFile, searchKey string, currentPage, totalPages int, hasFilter bool) *telegram.ReplyInlineMarkup {
+	return p.buildResultKeyboardWithEmojiMode(files, searchKey, currentPage, totalPages, hasFilter, p.isPremiumEmojiEnabled())
+}
+
+func (p *Plugin) buildResultKeyboardWithEmojiMode(files []search.MediaFile, searchKey string, currentPage, totalPages int, hasFilter bool, useCustomEmoji bool) *telegram.ReplyInlineMarkup {
 	kb := telegram.NewKeyboard()
 
 	// 1. Languages and Quality header row (Blue color)
-	if p.isPremiumEmojiEnabled() {
+	if useCustomEmoji {
 		kb.AddRow(
 			telegram.Button.Data("Language", fmt.Sprintf("languages#%s", searchKey)).Icon(p.getLanguageEmojiID()).Primary(),
 			telegram.Button.Data("Quality", fmt.Sprintf("qualities#%s", searchKey)).Icon(p.getQualityEmojiID()).Primary(),
@@ -1477,14 +1541,16 @@ func (p *Plugin) buildResultKeyboard(files []search.MediaFile, searchKey string,
 		)
 	}
 
-	// 2. File list rows (1 button per file)
+	// 2. File list rows (1 button per file; keep callback_data strictly <= 64 bytes)
 	for _, f := range files {
-		if p.isPremiumEmojiEnabled() {
+		cbToken := delivery.RegisterShortFileToken(f.FileID)
+		cbData := fmt.Sprintf("file#%s", cbToken)
+		if useCustomEmoji {
 			fileLabel := formatFileButtonLabelCustom(f, true)
-			kb.AddRow(telegram.Button.Data(fileLabel, fmt.Sprintf("file#%s", f.FileID)).Icon(p.getFileSizePrefixEmojiID()))
+			kb.AddRow(telegram.Button.Data(fileLabel, cbData).Icon(p.getFileSizePrefixEmojiID()))
 		} else {
 			fileLabel := formatFileButtonLabel(f)
-			kb.AddRow(telegram.Button.Data(fileLabel, fmt.Sprintf("file#%s", f.FileID)))
+			kb.AddRow(telegram.Button.Data(fileLabel, cbData))
 		}
 	}
 
@@ -1504,13 +1570,17 @@ func (p *Plugin) buildResultKeyboard(files []search.MediaFile, searchKey string,
 		if prevOffset < 0 {
 			prevOffset = 0
 		}
-		navButtons = append(navButtons, p.buildPrevButton(searchKey, prevOffset))
+		if useCustomEmoji {
+			navButtons = append(navButtons, p.buildPrevButton(searchKey, prevOffset))
+		} else {
+			navButtons = append(navButtons, telegram.Button.Data("◀ Previous", fmt.Sprintf("next|%s|%d", searchKey, prevOffset)).Success())
+		}
 	}
 
 	// Page indicator button: always present
 	// Green on page 1, Red on subsequent pages (currentPage > 1)
 	var pageBtn *telegram.KeyboardButtonCallback
-	if p.isPremiumEmojiEnabled() {
+	if useCustomEmoji {
 		pageLabel := fmt.Sprintf("page %d/%d", currentPage, totalPages)
 		pageBtn = telegram.Button.Data(pageLabel, "pages").Icon(p.getPageButtonEmojiID())
 	} else {
@@ -1527,7 +1597,11 @@ func (p *Plugin) buildResultKeyboard(files []search.MediaFile, searchKey string,
 	// Next button: only when currentPage < totalPages (Green color)
 	if currentPage < totalPages {
 		nextOffset := currentPage * maxFilesPerPage
-		navButtons = append(navButtons, p.buildNextButton(searchKey, nextOffset))
+		if useCustomEmoji {
+			navButtons = append(navButtons, p.buildNextButton(searchKey, nextOffset))
+		} else {
+			navButtons = append(navButtons, telegram.Button.Data("Next ▶", fmt.Sprintf("next|%s|%d", searchKey, nextOffset)).Success())
+		}
 	}
 
 	if len(navButtons) > 0 {
@@ -1583,6 +1657,180 @@ func (p *Plugin) getBotName(client *telegram.Client) string {
 		}
 	}
 	return "Bot"
+}
+
+func (p *Plugin) getBotUsername(client *telegram.Client) string {
+	if p != nil && p.appCtx != nil && p.appCtx.BotUser != nil {
+		if u := strings.TrimSpace(p.appCtx.BotUser.Username); u != "" {
+			return u
+		}
+	}
+	if client != nil {
+		if me, err := client.GetMe(); err == nil && me != nil {
+			return strings.TrimSpace(me.Username)
+		}
+	}
+	return ""
+}
+
+func (p *Plugin) renderResultForChat(chatID int64, client *telegram.Client, userMention, displayQuery string, result *search.SearchResult, searchKey string, hasFilter, forcePlainEmoji bool) (string, *telegram.ReplyInlineMarkup) {
+	botName := p.getBotName(client)
+	useCustomEmoji := !forcePlainEmoji && p.isPremiumEmojiEnabled()
+
+	mode := settings.ModeButton
+	if p != nil && p.appCtx != nil && p.appCtx.Settings != nil && chatID != 0 {
+		gs := p.appCtx.Settings.GetGroupSettings(context.Background(), chatID)
+		if gs != nil {
+			mode = settings.NormalizeResultMode(gs.ResultMode)
+		}
+	}
+
+	botUsername := p.getBotUsername(client)
+	if mode == settings.ModeLink && botUsername == "" {
+		mode = settings.ModeButton
+	}
+
+	if mode == settings.ModeList || mode == settings.ModeLink {
+		text, kb := p.buildListOrLinkView(mode, botUsername, userMention, displayQuery, result, searchKey, hasFilter, botName, useCustomEmoji)
+		return text, kb
+	}
+
+	var text string
+	if useCustomEmoji {
+		text = p.formatResultText(userMention, displayQuery, result.Page, result.TotalPages, result.Total, botName)
+	} else {
+		text = formatResultText(userMention, displayQuery, result.Page, result.TotalPages, result.Total, botName, p.getFilterDeleteMinutes())
+	}
+	if result.CorrectedFrom != "" {
+		text = strings.Replace(
+			text,
+			"Page No ›",
+			fmt.Sprintf("✨ <i>Auto-corrected from:</i> <code>%s</code>\n\n🗓️ Page No ›", html.EscapeString(result.CorrectedFrom)),
+			1,
+		)
+	}
+	kb := p.buildResultKeyboardWithEmojiMode(result.Files, searchKey, result.Page, result.TotalPages, hasFilter, useCustomEmoji)
+	return text, kb
+}
+
+func (p *Plugin) buildListOrLinkView(mode, botUsername, userMention, displayQuery string, result *search.SearchResult, searchKey string, hasFilter bool, botName string, useCustomEmoji bool) (string, *telegram.ReplyInlineMarkup) {
+	if userMention == "" {
+		userMention = "User"
+	}
+	if botName == "" {
+		botName = "Bot"
+	}
+	page := result.Page
+	if page < 1 {
+		page = 1
+	}
+	totalPages := result.TotalPages
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	deleteMins := p.getFilterDeleteMinutes()
+	if deleteMins <= 0 {
+		deleteMins = 15
+	}
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("𝗛𝗘𝗬 👋 %s 🫶\n", userMention))
+	sb.WriteString(fmt.Sprintf("📁 Query : %s\n", html.EscapeString(displayQuery)))
+	if result.CorrectedFrom != "" {
+		sb.WriteString(fmt.Sprintf("✨ <i>Auto-corrected from:</i> <code>%s</code>\n", html.EscapeString(result.CorrectedFrom)))
+	}
+	sb.WriteString(fmt.Sprintf("🗓️ Page No › %d / %d • 📦 Total: %d\n\n", page, totalPages, result.Total))
+
+	startIdx := (page - 1) * maxFilesPerPage
+	kb := telegram.NewKeyboard()
+
+	if useCustomEmoji {
+		kb.AddRow(
+			telegram.Button.Data("Language", fmt.Sprintf("languages#%s", searchKey)).Icon(p.getLanguageEmojiID()).Primary(),
+			telegram.Button.Data("Quality", fmt.Sprintf("qualities#%s", searchKey)).Icon(p.getQualityEmojiID()).Primary(),
+		)
+	} else {
+		kb.AddRow(
+			telegram.Button.Data("🌐 Languages", fmt.Sprintf("languages#%s", searchKey)).Primary(),
+			telegram.Button.Data("🎞 Quality", fmt.Sprintf("qualities#%s", searchKey)).Primary(),
+		)
+	}
+
+	var listBtns []telegram.KeyboardButton
+	for i, f := range result.Files {
+		num := startIdx + i + 1
+		size := strings.TrimSpace(f.Size)
+		if size == "" && f.FileSize > 0 {
+			size = formatBytes(f.FileSize)
+		}
+		if size == "" {
+			size = "N/A"
+		}
+		lang, qual, cleanTitle := extractFileMetadata(f.FileName, f.Caption)
+		if cleanTitle == "" {
+			cleanTitle = strings.TrimSpace(f.FileName)
+		}
+		runes := []rune(cleanTitle)
+		if len(runes) > 48 {
+			cleanTitle = string(runes[:45]) + "..."
+		}
+		meta := ""
+		if lang != "" && qual != "" {
+			meta = fmt.Sprintf(" [%s • %s]", lang, qual)
+		} else if lang != "" {
+			meta = fmt.Sprintf(" [%s]", lang)
+		} else if qual != "" {
+			meta = fmt.Sprintf(" [%s]", qual)
+		}
+
+		tok := delivery.RegisterShortFileToken(f.FileID)
+		if mode == settings.ModeLink {
+			url := fmt.Sprintf("https://t.me/%s?start=file_%s", botUsername, tok)
+			sb.WriteString(fmt.Sprintf("<b>%d.</b> <a href=\"%s\">%s%s</a> <code>[%s]</code>\n", num, url, html.EscapeString(cleanTitle), html.EscapeString(meta), html.EscapeString(size)))
+		} else {
+			sb.WriteString(fmt.Sprintf("<b>%d.</b> <code>%s%s</code> — <b>[%s]</b>\n", num, html.EscapeString(cleanTitle), html.EscapeString(meta), html.EscapeString(size)))
+			listBtns = append(listBtns, telegram.Button.Data(fmt.Sprintf("%d", num), fmt.Sprintf("file#%s", tok)))
+		}
+	}
+
+	if mode == settings.ModeList && len(listBtns) > 0 {
+		const cols = 4
+		for i := 0; i < len(listBtns); i += cols {
+			end := i + cols
+			if end > len(listBtns) {
+				end = len(listBtns)
+			}
+			kb.AddRow(listBtns[i:end]...)
+		}
+	}
+
+	var navButtons []telegram.KeyboardButton
+	if page > 1 {
+		prevOffset := (page - 2) * maxFilesPerPage
+		if prevOffset < 0 {
+			prevOffset = 0
+		}
+		navButtons = append(navButtons, telegram.Button.Data("◀ Previous", fmt.Sprintf("next|%s|%d", searchKey, prevOffset)).Success())
+	}
+	pageBtn := telegram.Button.Data(fmt.Sprintf("📄 Page %d / %d", page, totalPages), "pages")
+	if page > 1 {
+		pageBtn = pageBtn.Danger()
+	} else {
+		pageBtn = pageBtn.Success()
+	}
+	navButtons = append(navButtons, pageBtn)
+	if page < totalPages {
+		nextOffset := page * maxFilesPerPage
+		navButtons = append(navButtons, telegram.Button.Data("Next ▶", fmt.Sprintf("next|%s|%d", searchKey, nextOffset)).Success())
+	}
+	kb.AddRow(navButtons...)
+
+	if hasFilter {
+		kb.AddRow(telegram.Button.Data("↭ ʙᴀᴄᴋ ᴛᴏ ꜰɪʟᴇs ↭", fmt.Sprintf("back_all#%s", searchKey)))
+	}
+
+	sb.WriteString(fmt.Sprintf("\n<blockquote>✍️ NOTE : ⚠️ This Message Will Be Auto Deleted Within %d Mins ❗️</blockquote>\n©%s", deleteMins, html.EscapeString(botName)))
+	return sb.String(), kb.Build()
 }
 
 func (p *Plugin) getFilterDeleteMinutes() int {
@@ -1829,22 +2077,21 @@ func isKnownQuality(q string) bool {
 
 // Session helpers
 func (p *Plugin) saveSession(key string, sess *searchSession) {
-	p.sessMu.Lock()
-	defer p.sessMu.Unlock()
-	// Prune old sessions if map grows too large
-	if len(p.sessions) > 5000 {
-		for k := range p.sessions {
-			delete(p.sessions, k)
-			break
-		}
+	if p == nil || key == "" || sess == nil {
+		return
 	}
-	p.sessions[key] = sess
+	p.ensureSessionCache().Set(key, sess)
 }
 
 func (p *Plugin) getSession(key string) *searchSession {
-	p.sessMu.RLock()
-	defer p.sessMu.RUnlock()
-	return p.sessions[key]
+	if p == nil || key == "" {
+		return nil
+	}
+	sess, ok := p.ensureSessionCache().Get(key)
+	if !ok {
+		return nil
+	}
+	return sess
 }
 
 func (p *Plugin) recoverSessionFromMessage(msg *telegram.NewMessage, userID int64) *searchSession {
@@ -1862,7 +2109,7 @@ func (p *Plugin) recoverSessionFromMessage(msg *telegram.NewMessage, userID int6
 	lines := strings.Split(msg.Text(), "\n")
 	var recoveredUserMention string
 	for _, rawLine := range lines {
-		trimmed := strings.TrimSpace(rawLine)
+		trimmed := strings.TrimSpace(reCustomEmojiTag.ReplaceAllString(rawLine, ""))
 		if strings.HasPrefix(trimmed, "𝗛𝗘𝗬 👋") && strings.HasSuffix(trimmed, "🫶") {
 			mention := strings.TrimPrefix(trimmed, "𝗛𝗘𝗬 👋")
 			mention = strings.TrimSuffix(mention, "🫶")
@@ -1870,8 +2117,8 @@ func (p *Plugin) recoverSessionFromMessage(msg *telegram.NewMessage, userID int6
 			break
 		}
 	}
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(reCustomEmojiTag.ReplaceAllString(rawLine, ""))
 		var queryPart string
 		if strings.Contains(line, "Query:") {
 			idx := strings.Index(line, "Query:")

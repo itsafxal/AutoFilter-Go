@@ -21,11 +21,22 @@ type ChatStatus struct {
 	Reason     string `bson:"reason" json:"reason"`
 }
 
+// GroupSettingsDoc stores per-group display and search settings inside the groups collection.
+type GroupSettingsDoc struct {
+	ResultMode  string    `bson:"result_mode" json:"result_mode"`
+	AutoDelete  bool      `bson:"auto_delete" json:"auto_delete"`
+	SpellCheck  bool      `bson:"spell_check" json:"spell_check"`
+	IMDbEnabled bool      `bson:"imdb_enabled" json:"imdb_enabled"`
+	AutoFilter  bool      `bson:"auto_filter" json:"auto_filter"`
+	UpdatedAt   time.Time `bson:"updated_at" json:"updated_at"`
+}
+
 // Group represents a Telegram group document in the "groups" collection.
 type Group struct {
-	ID         int64      `bson:"id" json:"id"`
-	Title      string     `bson:"title" json:"title"`
-	ChatStatus ChatStatus `bson:"chat_status" json:"chat_status"`
+	ID         int64             `bson:"id" json:"id"`
+	Title      string            `bson:"title" json:"title"`
+	ChatStatus ChatStatus        `bson:"chat_status" json:"chat_status"`
+	Settings   *GroupSettingsDoc `bson:"settings,omitempty" json:"settings,omitempty"`
 }
 
 // MediaDoc represents an authoritative movie/file document in the media collections (e.g. "Telegram-Document").

@@ -111,6 +111,11 @@ func (p *Plugin) HandleParticipantUpdate(upd *telegram.ParticipantUpdate) error 
 		return nil
 	}
 
+	// Ignore broadcast channels: welcome messages & group tracking are strictly for groups/supergroups.
+	if upd.Channel != nil && upd.Channel.Broadcast && !upd.Channel.Megagroup {
+		return nil
+	}
+
 	// Only process events where the affected target is this bot
 	if upd.UserID() != botID {
 		return nil
@@ -152,6 +157,9 @@ func (p *Plugin) HandleParticipantUpdate(upd *telegram.ParticipantUpdate) error 
 // HandleChatAction intercepts add/delete member actions in basic group chats.
 func (p *Plugin) HandleChatAction(m *telegram.NewMessage) error {
 	if m == nil || m.Action == nil || p.appCtx == nil {
+		return nil
+	}
+	if m.IsChannel() || m.IsChannelPost() {
 		return nil
 	}
 

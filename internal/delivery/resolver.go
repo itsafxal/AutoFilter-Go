@@ -2,25 +2,59 @@ package delivery
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
+	"time"
 
 	"github.com/amarnathcjd/gogram/telegram"
+	"github.com/itsafxal/AutoFilter-Go/internal/cache"
 )
 
+const shortFileTokenPrefix = "tok_"
+
 var (
-	// FileRefCache stores fresh Telegram FileReference bytes keyed by file_id.
-	FileRefCache sync.Map
+	// shortFileTokenCache maps short deterministic callback/deep-link tokens ("tok_<12hex>") back to long FileIDs.
+	shortFileTokenCache = cache.New[string, string](10000, 24*time.Hour)
+)
+
+// RegisterShortFileToken returns fileID directly if it fits inside Telegram's 59-byte payload margin
+// ("file#" + id <= 64 bytes), or maps it to a short deterministic token ("tok_<12hex>") in a bounded LRU cache.
+func RegisterShortFileToken(fileID string) string {
+	if len("file#"+fileID) <= 64 || fileID == "" {
+		return fileID
+	}
+	sum := sha256.Sum256([]byte(fileID))
+	token := shortFileTokenPrefix + hex.EncodeToString(sum[:6])
+	shortFileTokenCache.Set(token, fileID)
+	return token
+}
+
+// ResolveShortFileToken unwraps a "tok_<12hex>" callback/deep-link token back to its full FileID if present.
+func ResolveShortFileToken(id string) string {
+	if !strings.HasPrefix(id, shortFileTokenPrefix) {
+		return id
+	}
+	if full, ok := shortFileTokenCache.Get(id); ok && full != "" {
+		return full
+	}
+	return id
+}
+
+var (
+	// fileRefCache stores fresh Telegram FileReference bytes keyed by file_id with bounded LRU+TTL eviction.
+	fileRefCache = cache.New[string, []byte](10000, 6*time.Hour)
 )
 
 // StoreFreshFileRef caches a fresh Telegram file reference byte slice for a file_id.
 func StoreFreshFileRef(fileID string, ref []byte) {
 	if fileID != "" && len(ref) > 0 {
-		FileRefCache.Store(fileID, ref)
+		copied := append([]byte(nil), ref...)
+		fileRefCache.Set(fileID, copied)
 	}
 }
 
@@ -29,10 +63,8 @@ func GetFreshFileRef(fileID string) ([]byte, bool) {
 	if fileID == "" {
 		return nil, false
 	}
-	if val, ok := FileRefCache.Load(fileID); ok {
-		if ref, ok := val.([]byte); ok && len(ref) > 0 {
-			return ref, true
-		}
+	if ref, ok := fileRefCache.Get(fileID); ok && len(ref) > 0 {
+		return ref, true
 	}
 	return nil, false
 }
@@ -44,14 +76,14 @@ type DeliveredMessage struct {
 }
 
 var (
-	// DeliveredMessages stores the last known delivered message for a file_id.
-	DeliveredMessages sync.Map
+	// deliveredMsgCache stores the last known delivered message for a file_id with bounded LRU+TTL eviction.
+	deliveredMsgCache = cache.New[string, *DeliveredMessage](10000, 6*time.Hour)
 )
 
 // StoreDeliveredMessage tracks where a file was sent so fresh references can be retrieved directly from Telegram.
 func StoreDeliveredMessage(fileID string, chatID int64, msgID int32) {
 	if fileID != "" && chatID != 0 && msgID != 0 {
-		DeliveredMessages.Store(fileID, &DeliveredMessage{ChatID: chatID, MsgID: msgID})
+		deliveredMsgCache.Set(fileID, &DeliveredMessage{ChatID: chatID, MsgID: msgID})
 	}
 }
 
@@ -60,10 +92,8 @@ func GetDeliveredMessage(fileID string) (*DeliveredMessage, bool) {
 	if fileID == "" {
 		return nil, false
 	}
-	if val, ok := DeliveredMessages.Load(fileID); ok {
-		if dm, ok := val.(*DeliveredMessage); ok {
-			return dm, true
-		}
+	if dm, ok := deliveredMsgCache.Get(fileID); ok && dm != nil {
+		return dm, true
 	}
 	return nil, false
 }

@@ -25,7 +25,8 @@ var (
 )
 
 const (
-	defaultChunkSize = 1024 * 1024 // 1 MB per streaming chunk
+	defaultChunkSize           = 1024 * 1024 // 1 MB per streaming chunk
+	maxConcurrentStreamChunks  = 32          // caps peak chunk buffer RAM (~32 MB) under high concurrent streaming load
 )
 
 // parseRangeHeader parses an RFC 7233 HTTP Range header.
@@ -102,6 +103,7 @@ type Handler struct {
 	config        Config
 	logger        *slog.Logger
 	startTime     time.Time
+	chunkSem      chan struct{}
 }
 
 // NewHandler creates a new stream HTTP request handler.
@@ -115,6 +117,7 @@ func NewHandler(provider MediaProvider, downloader TelegramDownloader, cfg Confi
 		config:        cfg,
 		logger:        logger,
 		startTime:     time.Now(),
+		chunkSem:      make(chan struct{}, maxConcurrentStreamChunks),
 	}
 }
 
@@ -499,10 +502,22 @@ p { color: #94a3b8; font-size: 14px; line-height: 1.6; }
 			return
 		}
 
+		// Acquire bounded chunk-download slot to keep RAM predictable under concurrent streaming bursts
+		if h.chunkSem != nil {
+			select {
+			case h.chunkSem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+		}
+
 		mediaForChunk := prepareUnboundedMedia(mediaToDownload)
 		data, _, err := h.downloader.DownloadChunk(mediaForChunk, int(alignedOffset), int(alignedEnd), chunkSize)
 		if err != nil {
 			if ctx.Err() != nil {
+				if h.chunkSem != nil {
+					<-h.chunkSem
+				}
 				return
 			}
 			// Automatic on-demand refresh if Telegram file reference expired
@@ -517,14 +532,17 @@ p { color: #94a3b8; font-size: 14px; line-height: 1.6; }
 					h.logger.Warn("file reference refresh failed", "file_id", fileID, "error", rErr)
 				}
 			}
-			if err != nil {
-				h.logger.Warn("stream chunk download error from telegram",
-					"file_id", fileID,
-					"offset", alignedOffset,
-					"error", err,
-				)
-				return
-			}
+		}
+		if h.chunkSem != nil {
+			<-h.chunkSem
+		}
+		if err != nil {
+			h.logger.Warn("stream chunk download error from telegram",
+				"file_id", fileID,
+				"offset", alignedOffset,
+				"error", err,
+			)
+			return
 		}
 
 		if len(data) == 0 {
@@ -546,12 +564,14 @@ p { color: #94a3b8; font-size: 14px; line-height: 1.6; }
 			chunk := data[sliceStart:sliceEnd]
 			if _, wErr := w.Write(chunk); wErr != nil {
 				// Client disconnected
+				data = nil
 				return
 			}
 			if flusher != nil {
 				flusher.Flush()
 			}
 		}
+		data = nil
 
 		offset = reqEnd
 	}

@@ -113,3 +113,14 @@ func isTransientError(err error) bool {
 		strings.Contains(s, "i/o timeout") ||
 		strings.Contains(s, "temporary failure")
 }
+
+// isPeerCacheError checks if Gogram failed to resolve a cold peer from its local cache.
+func isPeerCacheError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "missing from cache") ||
+		strings.Contains(s, "not in cache") ||
+		strings.Contains(s, "peer not found")
+}

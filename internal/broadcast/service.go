@@ -377,12 +377,70 @@ func (e *BroadcastEngine) runBroadcast(
 		}
 	}()
 
-	// 2. Setup worker pool & recipient channel
+	// 2. Setup bounded DB cleanup worker for blocked/deactivated/forbidden peers
+	type cleanupTask struct {
+		id      int64
+		isGroup bool
+	}
+	cleanupCh := make(chan cleanupTask, 512)
+	var cleanupWg sync.WaitGroup
+	cleanupWg.Add(1)
+	go func() {
+		defer cleanupWg.Done()
+		for task := range cleanupCh {
+			if e.db == nil {
+				continue
+			}
+			cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if task.isGroup && e.db.GroupRepo() != nil {
+				_ = e.db.GroupRepo().DeleteGroup(cctx, task.id)
+			} else if !task.isGroup && e.db.UserRepo() != nil {
+				_ = e.db.UserRepo().DeleteUser(cctx, task.id)
+			}
+			ccancel()
+		}
+	}()
+	enqueueCleanup := func(id int64, isGroup bool) {
+		select {
+		case cleanupCh <- cleanupTask{id: id, isGroup: isGroup}:
+		default:
+			// Drop overflow under extreme churn to preserve bounded memory
+		}
+	}
+
+	// Rate-limit cold peer cache refreshes across broadcast workers
+	var peerRefreshMu sync.Mutex
+	var lastPeerRefresh time.Time
+	refreshPeerCache := func(c *telegram.Client) {
+		if c == nil {
+			return
+		}
+		peerRefreshMu.Lock()
+		defer peerRefreshMu.Unlock()
+		if time.Since(lastPeerRefresh) < 3*time.Second {
+			return
+		}
+		lastPeerRefresh = time.Now()
+		pts := c.ExportPts()
+		if pts > 0 {
+			_, _ = c.GetDifference(pts, 100)
+		} else if st, err := c.UpdatesGetState(); err == nil && st != nil {
+			if st.Pts > 0 {
+				_, _ = c.GetDifference(st.Pts, 100)
+			}
+		}
+	}
+
+	// 3. Setup worker pool & recipient channel
 	concurrency := opts.Concurrency
 	recipientCh := make(chan int64, concurrency*2)
 	var workerWg sync.WaitGroup
 
 	asCopy := (opts.Mode == ModeCopy)
+	tgClient := e.client
+	if tgClient == nil && sourceMsg != nil {
+		tgClient = sourceMsg.Client
+	}
 
 	// Spawn N workers
 	for w := 0; w < concurrency; w++ {
@@ -400,9 +458,15 @@ func (e *BroadcastEngine) runBroadcast(
 					return
 				}
 
-				// Execute message delivery with retry on FloodWait/transient error
+				// Proactively hydrate peer cache once if cold after restart
+				if tgClient != nil && !tgClient.IdInCache(recipientID) {
+					refreshPeerCache(tgClient)
+				}
+
+				// Execute message delivery with retry on FloodWait/peer cache/transient error
 				delivered := false
 				retries := 0
+				peerRetried := false
 
 				for retries < 3 && !delivered && ctx.Err() == nil {
 					_, err := sourceMsg.ForwardTo(recipientID, &telegram.ForwardOptions{
@@ -413,6 +477,14 @@ func (e *BroadcastEngine) runBroadcast(
 						delivered = true
 						atomic.AddInt64(&successful, 1)
 						break
+					}
+
+					// 0. Cold Peer Cache Handling ("missing from cache" after bot restart)
+					if isPeerCacheError(err) && !peerRetried && tgClient != nil {
+						peerRetried = true
+						refreshPeerCache(tgClient)
+						retries++
+						continue
 					}
 
 					// 1. FloodWait Handling
@@ -435,30 +507,25 @@ func (e *BroadcastEngine) runBroadcast(
 						continue
 					}
 
-					// 2. User Blocked
+					// 2. User Blocked (clean up so subsequent broadcasts don't stall on blocked peers)
 					if isUserBlockedError(err) {
 						atomic.AddInt64(&blocked, 1)
+						enqueueCleanup(recipientID, recipientID < 0)
 						break
 					}
 
 					// 3. Account Deactivated
 					if isUserDeactivatedError(err) {
 						atomic.AddInt64(&deactivated, 1)
-						if e.db != nil && e.db.UserRepo() != nil {
-							go func(id int64) {
-								_ = e.db.UserRepo().DeleteUser(context.Background(), id)
-							}(recipientID)
-						}
+						enqueueCleanup(recipientID, false)
 						break
 					}
 
 					// 4. Chat Forbidden / Invalid Peer
 					if isChatForbiddenError(err) {
 						atomic.AddInt64(&failed, 1)
-						if e.db != nil && e.db.GroupRepo() != nil && recipientID < 0 {
-							go func(id int64) {
-								_ = e.db.GroupRepo().DeleteGroup(context.Background(), id)
-							}(recipientID)
+						if recipientID < 0 {
+							enqueueCleanup(recipientID, true)
 						}
 						break
 					}
@@ -466,7 +533,11 @@ func (e *BroadcastEngine) runBroadcast(
 					// 5. Transient Error
 					if isTransientError(err) && retries < 2 {
 						retries++
-						time.Sleep(time.Duration(retries*500) * time.Millisecond)
+						select {
+						case <-time.After(time.Duration(retries*500) * time.Millisecond):
+						case <-ctx.Done():
+							return
+						}
 						continue
 					}
 
@@ -480,7 +551,7 @@ func (e *BroadcastEngine) runBroadcast(
 		}(w)
 	}
 
-	// 3. Producer: stream recipient IDs from MongoDB cursor without loading into RAM
+	// 4. Producer: stream recipient IDs from MongoDB cursor without loading into RAM
 	var seen sync.Map
 	skipCount := opts.Skip
 
@@ -537,6 +608,10 @@ func (e *BroadcastEngine) runBroadcast(
 	// Close recipient channel & wait for workers
 	close(recipientCh)
 	workerWg.Wait()
+
+	// Drain bounded DB cleanup worker
+	close(cleanupCh)
+	cleanupWg.Wait()
 
 	// Stop progress updater
 	close(stopUpdater)

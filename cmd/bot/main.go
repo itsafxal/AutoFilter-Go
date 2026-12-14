@@ -14,6 +14,7 @@ import (
 	"github.com/itsafxal/AutoFilter-Go/internal/app"
 	"github.com/itsafxal/AutoFilter-Go/internal/config"
 	"github.com/itsafxal/AutoFilter-Go/internal/logging"
+	adminPlugin "github.com/itsafxal/AutoFilter-Go/plugins/admin"
 	"github.com/itsafxal/AutoFilter-Go/plugins/autodelete"
 	"github.com/itsafxal/AutoFilter-Go/plugins/autofilter"
 	batchPlugin "github.com/itsafxal/AutoFilter-Go/plugins/batch"
@@ -29,7 +30,9 @@ import (
 	"github.com/itsafxal/AutoFilter-Go/plugins/info"
 	"github.com/itsafxal/AutoFilter-Go/plugins/latest"
 	"github.com/itsafxal/AutoFilter-Go/plugins/lifecycle"
+	linkPlugin "github.com/itsafxal/AutoFilter-Go/plugins/link"
 	"github.com/itsafxal/AutoFilter-Go/plugins/ping"
+	settingsPlugin "github.com/itsafxal/AutoFilter-Go/plugins/settings"
 	"github.com/itsafxal/AutoFilter-Go/plugins/start"
 	streamPlugin "github.com/itsafxal/AutoFilter-Go/plugins/stream"
 )
@@ -125,6 +128,9 @@ func run() error {
 		batchPlugin.New(application.AppContext),
 		broadcastPlugin.New(application.AppContext, application.BroadcastService),
 		lifecycle.New(application.AppContext),
+		settingsPlugin.New(application.AppContext),
+		adminPlugin.New(application.AppContext),
+		linkPlugin.New(application.AppContext),
 	)
 	if err != nil {
 		return fmt.Errorf("plugin registration failure: %w", err)

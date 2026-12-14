@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -103,7 +104,23 @@ func (m *DBManager) DB() *sql.DB {
 	return m.db
 }
 
-// ExecWrite executes a write operation under a mutex to serialize SQLite writes safely.
+// WriteMutex returns the mutex used to serialize SQLite writes across repositories and services.
+func (m *DBManager) WriteMutex() *sync.Mutex {
+	return &m.writeLock
+}
+
+func isSQLiteBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked")
+}
+
+// ExecWrite executes a write operation under a mutex to serialize SQLite writes safely,
+// retrying briefly if an external connection triggers a transient SQLITE_BUSY error.
 func (m *DBManager) ExecWrite(fn func(tx *sql.Tx) error) error {
 	m.writeLock.Lock()
 	defer m.writeLock.Unlock()
@@ -112,24 +129,57 @@ func (m *DBManager) ExecWrite(fn func(tx *sql.Tx) error) error {
 		return errors.New("database is closed")
 	}
 
-	tx, err := m.db.Begin()
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-
-	defer func() {
-		if p := recover(); p != nil {
-			_ = tx.Rollback()
-			panic(p)
+	var lastErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt*25) * time.Millisecond)
 		}
-	}()
 
-	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
-		return err
+		tx, err := m.db.Begin()
+		if err != nil {
+			lastErr = fmt.Errorf("failed to begin transaction: %w", err)
+			if isSQLiteBusyErr(err) {
+				continue
+			}
+			return lastErr
+		}
+
+		var panicking bool
+		func() {
+			defer func() {
+				if p := recover(); p != nil {
+					panicking = true
+					_ = tx.Rollback()
+					panic(p)
+				}
+			}()
+			err = fn(tx)
+		}()
+		if panicking {
+			return lastErr
+		}
+
+		if err != nil {
+			_ = tx.Rollback()
+			lastErr = err
+			if isSQLiteBusyErr(err) {
+				continue
+			}
+			return err
+		}
+
+		if err := tx.Commit(); err != nil {
+			_ = tx.Rollback()
+			lastErr = err
+			if isSQLiteBusyErr(err) {
+				continue
+			}
+			return err
+		}
+		return nil
 	}
 
-	return tx.Commit()
+	return lastErr
 }
 
 // CheckpointWAL forces WAL checkpointing with TRUNCATE mode, flushing all journaled changes

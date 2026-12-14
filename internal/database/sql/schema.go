@@ -3,10 +3,26 @@ package sql
 import (
 	"context"
 	"fmt"
+	"strings"
 )
 
 // initSchema initializes the SQLite tables, indexes, and synchronization metadata.
 func (m *DBManager) initSchema(ctx context.Context) error {
+	// Upgrade legacy 1-column (file_name only) FTS5 table to index both file_name and caption.
+	var ftsSQL string
+	if err := m.db.QueryRowContext(ctx, "SELECT sql FROM sqlite_master WHERE type='table' AND name='media_fts';").Scan(&ftsSQL); err == nil {
+		if ftsSQL != "" && !strings.Contains(strings.ToLower(ftsSQL), "caption") {
+			for _, dropQ := range []string{
+				"DROP TRIGGER IF EXISTS media_ai;",
+				"DROP TRIGGER IF EXISTS media_ad;",
+				"DROP TRIGGER IF EXISTS media_au;",
+				"DROP TABLE IF EXISTS media_fts;",
+			} {
+				_, _ = m.db.ExecContext(ctx, dropQ)
+			}
+		}
+	}
+
 	queries := []string{
 		// 1. Authoritative media cache table matching TGxCyberBot schema
 		`CREATE TABLE IF NOT EXISTS media (
@@ -27,9 +43,10 @@ func (m *DBManager) initSchema(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_media_date_name ON media (date_saved DESC, file_name);`,
 		`CREATE INDEX IF NOT EXISTS idx_media_name_size ON media (file_name, file_size);`,
 
-		// 3. Ultra-fast Full-Text Search (FTS5 Trigram) for instant substring queries
+		// 3. Ultra-fast Full-Text Search (FTS5 Trigram) across file_name and caption
 		`CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
 			file_name,
+			caption,
 			content='media',
 			content_rowid='rowid',
 			tokenize='trigram'
@@ -37,14 +54,14 @@ func (m *DBManager) initSchema(ctx context.Context) error {
 
 		// 4. Triggers to keep media_fts synchronized with media table writes
 		`CREATE TRIGGER IF NOT EXISTS media_ai AFTER INSERT ON media BEGIN
-			INSERT INTO media_fts(rowid, file_name) VALUES (new.rowid, new.file_name);
+			INSERT INTO media_fts(rowid, file_name, caption) VALUES (new.rowid, new.file_name, COALESCE(new.caption, ''));
 		END;`,
 		`CREATE TRIGGER IF NOT EXISTS media_ad AFTER DELETE ON media BEGIN
-			INSERT INTO media_fts(media_fts, rowid, file_name) VALUES('delete', old.rowid, old.file_name);
+			INSERT INTO media_fts(media_fts, rowid, file_name, caption) VALUES('delete', old.rowid, old.file_name, COALESCE(old.caption, ''));
 		END;`,
 		`CREATE TRIGGER IF NOT EXISTS media_au AFTER UPDATE ON media BEGIN
-			INSERT INTO media_fts(media_fts, rowid, file_name) VALUES('delete', old.rowid, old.file_name);
-			INSERT INTO media_fts(rowid, file_name) VALUES (new.rowid, new.file_name);
+			INSERT INTO media_fts(media_fts, rowid, file_name, caption) VALUES('delete', old.rowid, old.file_name, COALESCE(old.caption, ''));
+			INSERT INTO media_fts(rowid, file_name, caption) VALUES (new.rowid, new.file_name, COALESCE(new.caption, ''));
 		END;`,
 
 		// 3. Synchronization state metadata table
@@ -141,6 +158,24 @@ func (m *DBManager) initSchema(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS batch_idx_items_batch_id ON batch_items (batch_id);`,
 		`CREATE INDEX IF NOT EXISTS batch_idx_items_seq ON batch_items (batch_id, sequence ASC);`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS uniq_batch_item_seq ON batch_items (batch_id, sequence);`,
+
+		// 10. Per-Group Search & Display Settings table
+		`CREATE TABLE IF NOT EXISTS group_settings (
+			chat_id INTEGER PRIMARY KEY,
+			result_mode TEXT NOT NULL DEFAULT 'button',
+			auto_delete INTEGER NOT NULL DEFAULT 1,
+			spell_check INTEGER NOT NULL DEFAULT 1,
+			imdb_enabled INTEGER NOT NULL DEFAULT 1,
+			auto_filter INTEGER NOT NULL DEFAULT 1,
+			updated_at TIMESTAMP NOT NULL
+		);`,
+
+		// 11. Global Runtime Bot Settings table (toggles without restart)
+		`CREATE TABLE IF NOT EXISTS bot_runtime_settings (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL,
+			updated_at TIMESTAMP NOT NULL
+		);`,
 	}
 
 	for _, query := range queries {

@@ -8,6 +8,57 @@ import (
 	"github.com/amarnathcjd/gogram/telegram"
 )
 
+func isPeerCached(client *telegram.Client, rawID, normID int64) bool {
+	if client == nil {
+		return false
+	}
+	if normID != 0 && client.IdInCache(normID) {
+		return true
+	}
+	if rawID != 0 && rawID != normID && client.IdInCache(rawID) {
+		return true
+	}
+	return false
+}
+
+// RefreshPeerCache actively refreshes Gogram's peer cache for the message's sender and chat.
+// It resolves the sender username directly when available and falls back to GetDifference.
+func RefreshPeerCache(m *telegram.NewMessage) bool {
+	if m == nil || m.Client == nil {
+		return false
+	}
+
+	client := m.Client
+	targetID := m.SenderID()
+	if targetID == 0 && m.IsPrivate() {
+		targetID = m.ChatID()
+	}
+	if targetID == 0 && m.Sender != nil && m.Sender.ID != 0 {
+		targetID = m.Sender.ID
+	}
+	normID := NormalizePeerID(targetID)
+
+	if m.Sender != nil && m.Sender.Username != "" {
+		_, _ = client.ResolveUsername(m.Sender.Username)
+		if isPeerCached(client, targetID, normID) {
+			HydrateMessage(m, targetID)
+			return true
+		}
+	}
+
+	pts := client.ExportPts()
+	if pts > 0 {
+		_, _ = client.GetDifference(pts, 100)
+	} else if state, err := client.UpdatesGetState(); err == nil && state != nil {
+		_, _ = client.GetDifference(state.Pts, 100)
+	}
+
+	if targetID != 0 {
+		HydrateMessage(m, targetID)
+	}
+	return isPeerCached(client, targetID, normID)
+}
+
 // EnsurePeerCached ensures that the message's sender and chat peers are fully resolved and present in Gogram's cache.
 // This eliminates the race condition where Gogram processes new incoming messages in parallel with its
 // asynchronous peer-fetching (fetchPeersBeforeUpdate), which otherwise causes the first message or command
@@ -31,37 +82,49 @@ func EnsurePeerCached(m *telegram.NewMessage, timeout time.Duration) bool {
 	client := m.Client
 	normID := NormalizePeerID(targetID)
 
-	// If already present in cache, ensure message fields (Sender, Peer, Chat) are properly hydrated
-	if client.IdInCache(normID) {
+	// Fast path: already present in cache.
+	if isPeerCached(client, targetID, normID) {
 		HydrateMessage(m, targetID)
 		return true
 	}
 
-	// Gogram automatically invokes fetchPeersBeforeUpdate concurrently on UpdateNewMessage.
-	// Poll briefly (every 25ms, up to timeout) to allow that fetch to finish and populate the cache.
-	deadline := time.Now().Add(timeout)
+	// Poll briefly for Gogram's background fetchPeersBeforeUpdate to finish without stalling for 2s.
+	pollWindow := timeout
+	if pollWindow > 600*time.Millisecond {
+		pollWindow = 600 * time.Millisecond
+	}
+	deadline := time.Now().Add(pollWindow)
 	for time.Now().Before(deadline) {
-		time.Sleep(25 * time.Millisecond)
-		if client.IdInCache(normID) {
+		time.Sleep(20 * time.Millisecond)
+		if isPeerCached(client, targetID, normID) {
 			HydrateMessage(m, targetID)
 			return true
 		}
 	}
 
-	// If still not in cache after waiting, actively fetch difference to synchronize peers
-	pts := client.ExportPts()
-	if pts > 0 {
-		_, _ = client.GetDifference(pts, 100)
-	} else if state, err := client.UpdatesGetState(); err == nil && state != nil {
-		_, _ = client.GetDifference(state.Pts, 100)
-	}
-
-	if client.IdInCache(normID) {
-		HydrateMessage(m, targetID)
+	// Active refresh: resolve username directly if available, then fall back to GetDifference.
+	if RefreshPeerCache(m) {
 		return true
 	}
 
-	return false
+	// Allow any final brief propagation up to the remaining budget.
+	remaining := timeout - pollWindow
+	if remaining > 400*time.Millisecond {
+		remaining = 400 * time.Millisecond
+	}
+	if remaining > 0 {
+		finalDeadline := time.Now().Add(remaining)
+		for time.Now().Before(finalDeadline) {
+			time.Sleep(25 * time.Millisecond)
+			if isPeerCached(client, targetID, normID) {
+				HydrateMessage(m, targetID)
+				return true
+			}
+		}
+	}
+
+	HydrateMessage(m, targetID)
+	return isPeerCached(client, targetID, normID)
 }
 
 // NormalizePeerID converts a negative channel ID (-100...) into a positive raw channel ID

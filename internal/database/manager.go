@@ -124,6 +124,28 @@ func (m *DatabaseManager) Init(ctx context.Context) error {
 			"media_shards", len(mediaShards),
 		)
 
+		// Ensure essential MongoDB indexes asynchronously so queries & dedup stay O(log N) without delaying boot
+		go func(uRepo *mongodb.UserRepository, gRepo *mongodb.GroupRepository, mRepo *mongodb.MediaRepository) {
+			defer func() { _ = recover() }()
+			idxCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			if uRepo != nil {
+				if err := uRepo.EnsureIndexes(idxCtx); err != nil && m.logger != nil {
+					m.logger.Warn("failed ensuring users MongoDB indexes", "error", err)
+				}
+			}
+			if gRepo != nil {
+				if err := gRepo.EnsureIndexes(idxCtx); err != nil && m.logger != nil {
+					m.logger.Warn("failed ensuring groups MongoDB indexes", "error", err)
+				}
+			}
+			if mRepo != nil {
+				if err := mRepo.EnsureIndexes(idxCtx); err != nil && m.logger != nil {
+					m.logger.Warn("failed ensuring media MongoDB indexes", "error", err)
+				}
+			}
+		}(m.userRepo, m.groupRepo, m.mongoMediaRepo)
+
 		// 3. Perform media synchronization from MongoDB to SQLite
 		m.syncer = sql.NewSyncer(m.sqlManager, m.mongoMediaRepo, m.logger, m.cfg.SyncBatchSize)
 
@@ -131,18 +153,31 @@ func (m *DatabaseManager) Init(ctx context.Context) error {
 			m.logger.Info("⚡ Media synchronization disabled (ENABLE_SYNC=false); running in high-speed zero-sync MongoDB direct mode")
 			m.completeSyncLocked(&sql.SyncResult{Skipped: true}, nil)
 		} else if m.cfg.BackgroundSync {
-			// Check if already populated to skip immediately
 			isComplete, _ := m.syncer.IsSyncComplete(ctx)
 			hasData, _ := m.syncer.HasData(ctx)
 			count, _ := m.syncer.GetTotalRows(ctx)
 			if isComplete && hasData {
-				m.logger.Info("SQLite media table is already populated and synchronized; skipping full migration",
+				// Mark search ready immediately from existing SQLite cache, then check for incremental delta in background
+				m.logger.Info("SQLite media cache available on boot; verifying incremental catchup in background",
 					"existing_records", count,
 				)
 				m.completeSyncLocked(&sql.SyncResult{Skipped: true, TotalInserted: count}, nil)
+				go func() {
+					defer func() { _ = recover() }()
+					bgCtx := context.Background()
+					if syncRes, err := m.syncer.Sync(bgCtx); err != nil {
+						m.logger.Warn("background incremental catchup check failed", "error", err)
+					} else if syncRes != nil && !syncRes.Skipped {
+						m.logger.Info("🎉 Background catchup synchronization finished",
+							"total_records", syncRes.TotalInserted,
+							"duration", syncRes.Duration.String(),
+						)
+					}
+				}()
 			} else {
 				m.logger.Info("⚡ Launching concurrent media migration in background to enable instant bot boot and rapid deployment...")
 				go func() {
+					defer func() { _ = recover() }()
 					bgCtx := context.Background()
 					syncRes, err := m.syncer.Sync(bgCtx)
 					if err != nil {
@@ -544,12 +579,18 @@ func (m *DatabaseManager) SaveMediaLiveAlternating(ctx context.Context, doc mong
 	sqlRepo := m.sqlMediaRepo
 	m.mu.RUnlock()
 
-	// Pre-write deduplication: check if file already exists across any shard or SQLite
+	// Pre-write deduplication: check if file already exists across any shard or SQLite.
+	// On transient lookup error, log warning and continue safely rather than dropping a new upload.
 	exists, err := m.CheckMediaExistsByDoc(ctx, doc)
 	if err != nil {
-		return "", fmt.Errorf("deduplication check error: %w", err)
-	}
-	if exists {
+		if m.logger != nil {
+			m.logger.Warn("⚠️ Live save deduplication check warning; proceeding with safe upsert",
+				"file_id", doc.FileID,
+				"file_name", doc.FileName,
+				"error", err,
+			)
+		}
+	} else if exists {
 		if sqlRepo != nil {
 			_ = sqlRepo.SaveMedia(ctx, MediaDocToRecord(doc))
 		}
@@ -605,9 +646,14 @@ func (m *DatabaseManager) SaveMediaLive(ctx context.Context, doc mongodb.MediaDo
 
 	exists, err := m.CheckMediaExistsByDoc(ctx, doc)
 	if err != nil {
-		return fmt.Errorf("deduplication check error: %w", err)
-	}
-	if exists {
+		if m.logger != nil {
+			m.logger.Warn("⚠️ Live save deduplication check warning; proceeding with safe upsert",
+				"file_id", doc.FileID,
+				"file_name", doc.FileName,
+				"error", err,
+			)
+		}
+	} else if exists {
 		if sqlRepo != nil {
 			_ = sqlRepo.SaveMedia(ctx, MediaDocToRecord(doc))
 		}
@@ -656,31 +702,44 @@ func (m *DatabaseManager) BulkSaveMedia(ctx context.Context, docs []mongodb.Medi
 	sqlRepo := m.sqlMediaRepo
 	m.mu.RUnlock()
 
-	// 1. Perform strict batch deduplication check across SQLite and all MongoDB shards
+	// 1. Perform batch deduplication check across SQLite and all MongoDB shards;
+	// on transient timeout/error, fall back to unordered InsertMany + SQLite REPLACE instead of dropping the batch.
 	existMap, checkErr := m.BulkCheckMediaExistsByDocs(ctx, docs)
-	if checkErr != nil {
-		return 0, 0, fmt.Errorf("pre-write deduplication check failed: %w", checkErr)
-	}
-
 	var toInsert []mongodb.MediaDoc
-	for _, d := range docs {
-		if existMap[d.FileID] {
-			duplicates++
-		} else {
-			toInsert = append(toInsert, d)
+	if checkErr != nil {
+		if m.logger != nil {
+			m.logger.Warn("⚠️ Pre-write deduplication check encountered error; proceeding with safe unordered upsert",
+				"error", checkErr,
+				"batch_size", len(docs),
+			)
+		}
+		toInsert = docs
+	} else {
+		for _, d := range docs {
+			if existMap[d.FileID] {
+				duplicates++
+			} else {
+				toInsert = append(toInsert, d)
+			}
 		}
 	}
 
-	// Always ensure existing docs are cached in local SQLite
+	// Always ensure docs are cached in local SQLite
+	var sqlErr error
 	if sqlRepo != nil {
 		records := make([]sql.MediaRecord, 0, len(docs))
 		for _, d := range docs {
 			records = append(records, MediaDocToRecord(d))
 		}
-		_ = sqlRepo.BulkSaveMedia(ctx, records)
+		if sqlErr = sqlRepo.BulkSaveMedia(ctx, records); sqlErr != nil && m.logger != nil {
+			m.logger.Error("failed saving batch to local SQLite runtime", "records", len(records), "error", sqlErr)
+		}
 	}
 
 	if len(toInsert) == 0 {
+		if mongoRepo == nil && sqlErr != nil {
+			return 0, duplicates, sqlErr
+		}
 		return 0, duplicates, nil
 	}
 
@@ -691,6 +750,9 @@ func (m *DatabaseManager) BulkSaveMedia(ctx context.Context, docs []mongodb.Medi
 		duplicates += d
 		mongoErr = mErr
 	} else {
+		if sqlErr != nil {
+			return 0, duplicates, sqlErr
+		}
 		saved = len(toInsert)
 	}
 
@@ -710,6 +772,113 @@ func (m *DatabaseManager) BulkSaveMedia(ctx context.Context, docs []mongodb.Medi
 	return saved, duplicates, nil
 }
 
+// DeleteMedia deletes a single file by fileID from MongoDB shards and SQLite runtime.
+func (m *DatabaseManager) DeleteMedia(ctx context.Context, fileID string) (int64, error) {
+	m.mu.RLock()
+	mongoRepo := m.mongoMediaRepo
+	sqlRepo := m.sqlMediaRepo
+	m.mu.RUnlock()
+
+	var deleted int64
+	if mongoRepo != nil {
+		d, err := mongoRepo.DeleteFile(ctx, fileID)
+		if err != nil {
+			return d, err
+		}
+		deleted += d
+	}
+	if sqlRepo != nil {
+		sd, err := sqlRepo.DeleteMedia(ctx, fileID)
+		if err != nil && deleted == 0 {
+			return 0, err
+		}
+		if sd > deleted {
+			deleted = sd
+		}
+	}
+	return deleted, nil
+}
+
+// DeleteMediaByKeyword deletes all indexed media matching keyword from MongoDB shards and SQLite.
+func (m *DatabaseManager) DeleteMediaByKeyword(ctx context.Context, keyword string) (int64, error) {
+	m.mu.RLock()
+	mongoRepo := m.mongoMediaRepo
+	sqlRepo := m.sqlMediaRepo
+	m.mu.RUnlock()
+
+	var mongoDeleted, sqlDeleted int64
+	if mongoRepo != nil {
+		d, err := mongoRepo.DeleteByKeyword(ctx, keyword)
+		if err != nil {
+			return d, err
+		}
+		mongoDeleted = d
+	}
+	if sqlRepo != nil {
+		sd, err := sqlRepo.DeleteByKeyword(ctx, keyword)
+		if err != nil && mongoDeleted == 0 {
+			return 0, err
+		}
+		sqlDeleted = sd
+	}
+	if mongoDeleted > sqlDeleted {
+		return mongoDeleted, nil
+	}
+	return sqlDeleted, nil
+}
+
+// DeleteAllMedia deletes every indexed media document across MongoDB shards and SQLite.
+func (m *DatabaseManager) DeleteAllMedia(ctx context.Context) (int64, error) {
+	m.mu.RLock()
+	mongoRepo := m.mongoMediaRepo
+	sqlRepo := m.sqlMediaRepo
+	m.mu.RUnlock()
+
+	var deleted int64
+	if mongoRepo != nil {
+		d, err := mongoRepo.DeleteAllMedia(ctx)
+		if err != nil {
+			return d, err
+		}
+		deleted = d
+	}
+	if sqlRepo != nil {
+		sd, err := sqlRepo.DeleteAllMedia(ctx)
+		if err != nil && deleted == 0 {
+			return 0, err
+		}
+		if sd > deleted {
+			deleted = sd
+		}
+	}
+	return deleted, nil
+}
+
+// DeleteDuplicateMedia removes duplicate (file_name, file_size) entries in SQLite and corresponding MongoDB records.
+func (m *DatabaseManager) DeleteDuplicateMedia(ctx context.Context) (int64, error) {
+	m.mu.RLock()
+	mongoRepo := m.mongoMediaRepo
+	sqlRepo := m.sqlMediaRepo
+	m.mu.RUnlock()
+
+	if sqlRepo == nil {
+		return 0, nil
+	}
+	dupIDs, err := sqlRepo.DeleteDuplicates(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if len(dupIDs) == 0 {
+		return 0, nil
+	}
+	if mongoRepo != nil {
+		for _, fid := range dupIDs {
+			_, _ = mongoRepo.DeleteFile(ctx, fid)
+		}
+	}
+	return int64(len(dupIDs)), nil
+}
+
 // BulkSaveMediaAlternating saves docs in alternating batches with strict pre-write deduplication.
 func (m *DatabaseManager) BulkSaveMediaAlternating(ctx context.Context, docs []mongodb.MediaDoc, chunkSize int) (saved int, duplicates int, err error) {
 	if len(docs) == 0 {
@@ -721,31 +890,44 @@ func (m *DatabaseManager) BulkSaveMediaAlternating(ctx context.Context, docs []m
 	sqlRepo := m.sqlMediaRepo
 	m.mu.RUnlock()
 
-	// 1. Perform strict batch deduplication check across SQLite and all MongoDB shards
+	// 1. Perform batch deduplication check across SQLite and all MongoDB shards;
+	// on transient timeout/error, fall back to unordered InsertMany + SQLite REPLACE instead of dropping the batch.
 	existMap, checkErr := m.BulkCheckMediaExistsByDocs(ctx, docs)
-	if checkErr != nil {
-		return 0, 0, fmt.Errorf("pre-write deduplication check failed: %w", checkErr)
-	}
-
 	var toInsert []mongodb.MediaDoc
-	for _, d := range docs {
-		if existMap[d.FileID] {
-			duplicates++
-		} else {
-			toInsert = append(toInsert, d)
+	if checkErr != nil {
+		if m.logger != nil {
+			m.logger.Warn("⚠️ Pre-write deduplication check encountered error; proceeding with safe unordered upsert",
+				"error", checkErr,
+				"batch_size", len(docs),
+			)
+		}
+		toInsert = docs
+	} else {
+		for _, d := range docs {
+			if existMap[d.FileID] {
+				duplicates++
+			} else {
+				toInsert = append(toInsert, d)
+			}
 		}
 	}
 
-	// Always ensure existing docs are cached in local SQLite
+	// Always ensure docs are cached in local SQLite
+	var sqlErr error
 	if sqlRepo != nil {
 		records := make([]sql.MediaRecord, 0, len(docs))
 		for _, d := range docs {
 			records = append(records, MediaDocToRecord(d))
 		}
-		_ = sqlRepo.BulkSaveMedia(ctx, records)
+		if sqlErr = sqlRepo.BulkSaveMedia(ctx, records); sqlErr != nil && m.logger != nil {
+			m.logger.Error("failed saving alternating batch to local SQLite runtime", "records", len(records), "error", sqlErr)
+		}
 	}
 
 	if len(toInsert) == 0 {
+		if mongoRepo == nil && sqlErr != nil {
+			return 0, duplicates, sqlErr
+		}
 		return 0, duplicates, nil
 	}
 
@@ -760,6 +942,9 @@ func (m *DatabaseManager) BulkSaveMediaAlternating(ctx context.Context, docs []m
 		duplicates += d
 		mongoErr = mErr
 	} else {
+		if sqlErr != nil {
+			return 0, duplicates, sqlErr
+		}
 		saved = len(toInsert)
 	}
 
@@ -777,4 +962,111 @@ func (m *DatabaseManager) BulkSaveMediaAlternating(ctx context.Context, docs []m
 	}
 
 	return saved, duplicates, nil
+}
+
+// DeleteMedia deletes a single file by fileID from MongoDB shards and SQLite runtime.
+func (m *DatabaseManager) DeleteMedia(ctx context.Context, fileID string) (int64, error) {
+	m.mu.RLock()
+	mongoRepo := m.mongoMediaRepo
+	sqlRepo := m.sqlMediaRepo
+	m.mu.RUnlock()
+
+	var deleted int64
+	if mongoRepo != nil {
+		d, err := mongoRepo.DeleteFile(ctx, fileID)
+		if err != nil {
+			return d, err
+		}
+		deleted += d
+	}
+	if sqlRepo != nil {
+		sd, err := sqlRepo.DeleteMedia(ctx, fileID)
+		if err != nil && deleted == 0 {
+			return 0, err
+		}
+		if sd > deleted {
+			deleted = sd
+		}
+	}
+	return deleted, nil
+}
+
+// DeleteMediaByKeyword deletes all indexed media matching keyword from MongoDB shards and SQLite.
+func (m *DatabaseManager) DeleteMediaByKeyword(ctx context.Context, keyword string) (int64, error) {
+	m.mu.RLock()
+	mongoRepo := m.mongoMediaRepo
+	sqlRepo := m.sqlMediaRepo
+	m.mu.RUnlock()
+
+	var mongoDeleted, sqlDeleted int64
+	if mongoRepo != nil {
+		d, err := mongoRepo.DeleteByKeyword(ctx, keyword)
+		if err != nil {
+			return d, err
+		}
+		mongoDeleted = d
+	}
+	if sqlRepo != nil {
+		sd, err := sqlRepo.DeleteByKeyword(ctx, keyword)
+		if err != nil && mongoDeleted == 0 {
+			return 0, err
+		}
+		sqlDeleted = sd
+	}
+	if mongoDeleted > sqlDeleted {
+		return mongoDeleted, nil
+	}
+	return sqlDeleted, nil
+}
+
+// DeleteAllMedia deletes every indexed media document across MongoDB shards and SQLite.
+func (m *DatabaseManager) DeleteAllMedia(ctx context.Context) (int64, error) {
+	m.mu.RLock()
+	mongoRepo := m.mongoMediaRepo
+	sqlRepo := m.sqlMediaRepo
+	m.mu.RUnlock()
+
+	var deleted int64
+	if mongoRepo != nil {
+		d, err := mongoRepo.DeleteAllMedia(ctx)
+		if err != nil {
+			return d, err
+		}
+		deleted = d
+	}
+	if sqlRepo != nil {
+		sd, err := sqlRepo.DeleteAllMedia(ctx)
+		if err != nil && deleted == 0 {
+			return 0, err
+		}
+		if sd > deleted {
+			deleted = sd
+		}
+	}
+	return deleted, nil
+}
+
+// DeleteDuplicateMedia removes duplicate (file_name, file_size) entries in SQLite and corresponding MongoDB records.
+func (m *DatabaseManager) DeleteDuplicateMedia(ctx context.Context) (int64, error) {
+	m.mu.RLock()
+	mongoRepo := m.mongoMediaRepo
+	sqlRepo := m.sqlMediaRepo
+	m.mu.RUnlock()
+
+	if sqlRepo == nil {
+		return 0, nil
+	}
+	dupIDs, err := sqlRepo.DeleteDuplicates(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if len(dupIDs) == 0 {
+		return 0, nil
+	}
+	if mongoRepo != nil {
+		for _, fid := range dupIDs {
+			_, _ = mongoRepo.DeleteFile(ctx, fid)
+		}
+	}
+	return int64(len(dupIDs)), nil
 }

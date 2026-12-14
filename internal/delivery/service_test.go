@@ -711,3 +711,22 @@ func TestDelivery_FastDownloadButton(t *testing.T) {
 		t.Errorf("expected no custom emoji icon when disabled, got %v", dlBtnDisabled.Style.Icon)
 	}
 }
+
+func TestShortFileToken_RoundTrip(t *testing.T) {
+	shortID := "BQACAgUAAxkBAAIB"
+	if got := RegisterShortFileToken(shortID); got != shortID {
+		t.Errorf("expected short ID to pass through unchanged, got %q", got)
+	}
+
+	longID := strings.Repeat("BQACAgUAAx", 9) // 90 chars (> 59 byte limit for file#)
+	token := RegisterShortFileToken(longID)
+	if len("file#"+token) > 64 {
+		t.Fatalf("expected 'file#' + token to stay <= 64 bytes, got %d (%q)", len("file#"+token), token)
+	}
+	if !strings.HasPrefix(token, "tok_") {
+		t.Errorf("expected tok_ prefix, got %q", token)
+	}
+	if resolved := ResolveShortFileToken(token); resolved != longID {
+		t.Errorf("expected resolved ID %q, got %q", longID, resolved)
+	}
+}

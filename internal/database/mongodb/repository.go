@@ -32,21 +32,13 @@ func NewUserRepository(db *mongo.Database) *UserRepository {
 	}
 }
 
-// AddUser adds a new user if not already present.
+// AddUser adds a new user atomically if not already present (single round-trip upsert).
 func (r *UserRepository) AddUser(ctx context.Context, id int64, name string) error {
 	if r == nil || r.col == nil || id <= 0 {
 		return errors.New("invalid repository or user id")
 	}
 
-	exists, err := r.IsUserExist(ctx, id)
-	if err != nil {
-		return err
-	}
-	if exists {
-		return nil
-	}
-
-	userName := name
+	userName := strings.TrimSpace(name)
 	if userName == "" {
 		userName = "User"
 	}
@@ -60,15 +52,36 @@ func (r *UserRepository) AddUser(ctx context.Context, id int64, name string) err
 		},
 	}
 
-	_, err = r.col.InsertOne(ctx, userDoc)
+	opts := options.Update().SetUpsert(true)
+	_, err := r.col.UpdateOne(
+		ctx,
+		bson.M{"id": id},
+		bson.M{"$setOnInsert": userDoc},
+		opts,
+	)
 	if err != nil {
-		// Ignore duplicate key error if another concurrent call inserted
 		if mongo.IsDuplicateKeyError(err) {
 			return nil
 		}
-		return fmt.Errorf("failed to insert user %d: %w", id, err)
+		return fmt.Errorf("failed to upsert user %d: %w", id, err)
 	}
 
+	return nil
+}
+
+// EnsureIndexes creates unique indexes on the users collection for fast O(1) lookups.
+func (r *UserRepository) EnsureIndexes(ctx context.Context) error {
+	if r == nil || r.col == nil {
+		return nil
+	}
+	idx := mongo.IndexModel{
+		Keys:    bson.D{{Key: "id", Value: 1}},
+		Options: options.Index().SetUnique(true).SetBackground(true),
+	}
+	_, err := r.col.Indexes().CreateOne(ctx, idx)
+	if err != nil && !mongo.IsDuplicateKeyError(err) {
+		return fmt.Errorf("failed to ensure users index: %w", err)
+	}
 	return nil
 }
 
@@ -192,21 +205,13 @@ func NewGroupRepository(db *mongo.Database) *GroupRepository {
 	}
 }
 
-// AddGroup adds a new group chat if not already present.
+// AddGroup adds a new group chat atomically if not already present (single round-trip upsert).
 func (r *GroupRepository) AddGroup(ctx context.Context, id int64, title string) error {
 	if r == nil || r.col == nil || id == 0 {
 		return errors.New("invalid repository or chat id")
 	}
 
-	exists, err := r.IsGroupExist(ctx, id)
-	if err != nil {
-		return err
-	}
-	if exists {
-		return nil
-	}
-
-	chatTitle := title
+	chatTitle := strings.TrimSpace(title)
 	if chatTitle == "" {
 		chatTitle = "Group"
 	}
@@ -220,14 +225,36 @@ func (r *GroupRepository) AddGroup(ctx context.Context, id int64, title string) 
 		},
 	}
 
-	_, err = r.col.InsertOne(ctx, groupDoc)
+	opts := options.Update().SetUpsert(true)
+	_, err := r.col.UpdateOne(
+		ctx,
+		bson.M{"id": id},
+		bson.M{"$setOnInsert": groupDoc},
+		opts,
+	)
 	if err != nil {
 		if mongo.IsDuplicateKeyError(err) {
 			return nil
 		}
-		return fmt.Errorf("failed to insert group %d: %w", id, err)
+		return fmt.Errorf("failed to upsert group %d: %w", id, err)
 	}
 
+	return nil
+}
+
+// EnsureIndexes creates unique indexes on the groups collection for fast O(1) lookups.
+func (r *GroupRepository) EnsureIndexes(ctx context.Context) error {
+	if r == nil || r.col == nil {
+		return nil
+	}
+	idx := mongo.IndexModel{
+		Keys:    bson.D{{Key: "id", Value: 1}},
+		Options: options.Index().SetUnique(true).SetBackground(true),
+	}
+	_, err := r.col.Indexes().CreateOne(ctx, idx)
+	if err != nil && !mongo.IsDuplicateKeyError(err) {
+		return fmt.Errorf("failed to ensure groups index: %w", err)
+	}
 	return nil
 }
 
@@ -310,6 +337,32 @@ func (r *GroupRepository) EnableGroup(ctx context.Context, id int64) error {
 				"chat_status.reason":      "",
 			},
 		},
+	)
+	return err
+}
+
+// UpdateGroupSettings updates or inserts per-group filter/display settings in MongoDB.
+func (r *GroupRepository) UpdateGroupSettings(ctx context.Context, id int64, s *GroupSettingsDoc) error {
+	if r == nil || r.col == nil || id == 0 || s == nil {
+		return errors.New("invalid repository, group id, or settings")
+	}
+	_, err := r.col.UpdateOne(
+		ctx,
+		bson.M{"id": id},
+		bson.M{
+			"$set": bson.M{
+				"settings": s,
+			},
+			"$setOnInsert": bson.M{
+				"id":    id,
+				"title": "Group",
+				"chat_status": ChatStatus{
+					IsDisabled: false,
+					Reason:     "",
+				},
+			},
+		},
+		options.Update().SetUpsert(true),
 	)
 	return err
 }
@@ -496,6 +549,66 @@ func (r *MediaRepository) StreamShard(ctx context.Context, shardIndex int, callb
 	return streamed, nil
 }
 
+// StreamShardBatchesSince streams documents from shardIndex whose `date` >= since,
+// leveraging the {date: -1} index for fast incremental startup synchronization.
+func (r *MediaRepository) StreamShardBatchesSince(ctx context.Context, shardIndex int, since time.Time, batchSize int, callback func(batch []MediaDoc) error) (int64, error) {
+	if r == nil || shardIndex < 0 || shardIndex >= len(r.shards) {
+		return 0, fmt.Errorf("invalid shard index: %d", shardIndex)
+	}
+
+	shard := r.shards[shardIndex]
+	if shard.Col == nil {
+		return 0, fmt.Errorf("shard %s collection is nil", shard.Label)
+	}
+
+	if batchSize <= 0 {
+		batchSize = 2000
+	}
+
+	filter := bson.M{"date": bson.M{"$gte": since}}
+	opts := options.Find().SetBatchSize(int32(batchSize))
+
+	cursor, err := shard.Col.Find(ctx, filter, opts)
+	if err != nil {
+		return 0, fmt.Errorf("failed to open incremental cursor on shard %s (%s): %w", shard.Label, shard.Col.Name(), err)
+	}
+	defer cursor.Close(context.Background())
+
+	var streamed int64
+	batch := make([]MediaDoc, 0, batchSize)
+
+	for cursor.Next(ctx) {
+		var doc MediaDoc
+		if err := cursor.Decode(&doc); err != nil {
+			continue
+		}
+		if doc.FileID == "" {
+			continue
+		}
+		batch = append(batch, doc)
+		if len(batch) >= batchSize {
+			streamed += int64(len(batch))
+			if err := callback(batch); err != nil {
+				return streamed, err
+			}
+			batch = make([]MediaDoc, 0, batchSize)
+		}
+	}
+
+	if len(batch) > 0 {
+		streamed += int64(len(batch))
+		if err := callback(batch); err != nil {
+			return streamed, err
+		}
+	}
+
+	if err := cursor.Err(); err != nil {
+		return streamed, fmt.Errorf("incremental cursor error on shard %s: %w", shard.Label, err)
+	}
+
+	return streamed, nil
+}
+
 // StreamShardBatches streams documents in slices of batchSize to eliminate per-document channel overhead.
 func (r *MediaRepository) StreamShardBatches(ctx context.Context, shardIndex int, batchSize int, callback func(batch []MediaDoc) error) (int64, error) {
 	if r == nil || shardIndex < 0 || shardIndex >= len(r.shards) {
@@ -561,6 +674,66 @@ func (r *MediaRepository) StreamShardBatches(ctx context.Context, shardIndex int
 
 	if err := cursor.Err(); err != nil {
 		return streamed, fmt.Errorf("cursor error on shard %s: %w", shard.Label, err)
+	}
+
+	return streamed, nil
+}
+
+// StreamShardBatchesSince streams documents from shardIndex whose `date` >= since,
+// leveraging the {date: -1} index for fast incremental startup synchronization.
+func (r *MediaRepository) StreamShardBatchesSince(ctx context.Context, shardIndex int, since time.Time, batchSize int, callback func(batch []MediaDoc) error) (int64, error) {
+	if r == nil || shardIndex < 0 || shardIndex >= len(r.shards) {
+		return 0, fmt.Errorf("invalid shard index: %d", shardIndex)
+	}
+
+	shard := r.shards[shardIndex]
+	if shard.Col == nil {
+		return 0, fmt.Errorf("shard %s collection is nil", shard.Label)
+	}
+
+	if batchSize <= 0 {
+		batchSize = 2000
+	}
+
+	filter := bson.M{"date": bson.M{"$gte": since}}
+	opts := options.Find().SetBatchSize(int32(batchSize))
+
+	cursor, err := shard.Col.Find(ctx, filter, opts)
+	if err != nil {
+		return 0, fmt.Errorf("failed to open incremental cursor on shard %s (%s): %w", shard.Label, shard.Col.Name(), err)
+	}
+	defer cursor.Close(context.Background())
+
+	var streamed int64
+	batch := make([]MediaDoc, 0, batchSize)
+
+	for cursor.Next(ctx) {
+		var doc MediaDoc
+		if err := cursor.Decode(&doc); err != nil {
+			continue
+		}
+		if doc.FileID == "" {
+			continue
+		}
+		batch = append(batch, doc)
+		if len(batch) >= batchSize {
+			streamed += int64(len(batch))
+			if err := callback(batch); err != nil {
+				return streamed, err
+			}
+			batch = make([]MediaDoc, 0, batchSize)
+		}
+	}
+
+	if len(batch) > 0 {
+		streamed += int64(len(batch))
+		if err := callback(batch); err != nil {
+			return streamed, err
+		}
+	}
+
+	if err := cursor.Err(); err != nil {
+		return streamed, fmt.Errorf("incremental cursor error on shard %s: %w", shard.Label, err)
 	}
 
 	return streamed, nil
@@ -1303,4 +1476,114 @@ func (r *MediaRepository) BulkSaveMediaAlternating(ctx context.Context, docs []M
 	}
 
 	return saved, duplicates, nil
+}
+
+// EnsureIndexes creates essential indexes on each media shard collection:
+// - {file_name: 1, file_size: 1} for fast O(log N) deduplication and name+size lookups
+// - {date: -1} for fast /latest and incremental startup synchronization
+// - {file_name: "text"} for fast MongoDB direct fallback text queries
+func (r *MediaRepository) EnsureIndexes(ctx context.Context) error {
+	if r == nil || len(r.shards) == 0 {
+		return nil
+	}
+
+	models := []mongo.IndexModel{
+		{
+			Keys:    bson.D{{Key: "file_name", Value: 1}, {Key: "file_size", Value: 1}},
+			Options: options.Index().SetBackground(true),
+		},
+		{
+			Keys:    bson.D{{Key: "date", Value: -1}},
+			Options: options.Index().SetBackground(true),
+		},
+		{
+			Keys:    bson.D{{Key: "file_name", Value: "text"}},
+			Options: options.Index().SetDefaultLanguage("none").SetBackground(true),
+		},
+	}
+
+	var firstErr error
+	for _, shard := range r.shards {
+		if shard.Col == nil {
+			continue
+		}
+		for _, m := range models {
+			if _, err := shard.Col.Indexes().CreateOne(ctx, m); err != nil {
+				// Ignore harmless index options conflicts on existing deployments (code 85 / 86)
+				msg := strings.ToLower(err.Error())
+				if strings.Contains(msg, "already exists") || strings.Contains(msg, "indexoptionsconflict") || strings.Contains(msg, "indexkeyspecsconflict") {
+					continue
+				}
+				if firstErr == nil {
+					firstErr = fmt.Errorf("shard %s EnsureIndexes error: %w", shard.Label, err)
+				}
+			}
+		}
+	}
+	return firstErr
+}
+
+// DeleteFile deletes a file by _id across all configured MongoDB media shards.
+func (r *MediaRepository) DeleteFile(ctx context.Context, fileID string) (int64, error) {
+	if r == nil || len(r.shards) == 0 || strings.TrimSpace(fileID) == "" {
+		return 0, nil
+	}
+	var deleted int64
+	for _, shard := range r.shards {
+		if shard.Col == nil {
+			continue
+		}
+		res, err := shard.Col.DeleteOne(ctx, bson.M{"_id": fileID})
+		if err != nil {
+			return deleted, err
+		}
+		deleted += res.DeletedCount
+	}
+	return deleted, nil
+}
+
+// DeleteByKeyword deletes all files matching keyword (case-insensitive substring on file_name or caption) across shards.
+func (r *MediaRepository) DeleteByKeyword(ctx context.Context, keyword string) (int64, error) {
+	kw := strings.TrimSpace(keyword)
+	if r == nil || len(r.shards) == 0 || kw == "" {
+		return 0, nil
+	}
+	escaped := regexp.QuoteMeta(kw)
+	filter := bson.M{
+		"$or": []bson.M{
+			{"file_name": bson.M{"$regex": escaped, "$options": "i"}},
+			{"caption": bson.M{"$regex": escaped, "$options": "i"}},
+		},
+	}
+	var deleted int64
+	for _, shard := range r.shards {
+		if shard.Col == nil {
+			continue
+		}
+		res, err := shard.Col.DeleteMany(ctx, filter)
+		if err != nil {
+			return deleted, err
+		}
+		deleted += res.DeletedCount
+	}
+	return deleted, nil
+}
+
+// DeleteAllMedia deletes every document across all configured MongoDB media shards.
+func (r *MediaRepository) DeleteAllMedia(ctx context.Context) (int64, error) {
+	if r == nil || len(r.shards) == 0 {
+		return 0, nil
+	}
+	var deleted int64
+	for _, shard := range r.shards {
+		if shard.Col == nil {
+			continue
+		}
+		res, err := shard.Col.DeleteMany(ctx, bson.M{})
+		if err != nil {
+			return deleted, err
+		}
+		deleted += res.DeletedCount
+	}
+	return deleted, nil
 }

@@ -71,6 +71,19 @@ var knownChannelKeywords = map[string]struct{}{
 	"official": {}, "group": {}, "team": {}, "bot": {},
 }
 
+// releaseEditionTokens are non-title edition/source/streaming release tags that may appear
+// inside filenames without changing the underlying movie identity.
+var releaseEditionTokens = map[string]struct{}{
+	"uncut": {}, "extended": {}, "unrated": {}, "remastered": {}, "imax": {},
+	"directors": {}, "director": {}, "theatrical": {}, "edition": {}, "cut": {},
+	"proper": {}, "repack": {}, "predvd": {}, "hdcam": {}, "hdts": {},
+	"telesync": {}, "camrip": {}, "cam": {}, "hdr10": {}, "dolby": {},
+	"atmos": {}, "vision": {}, "dv": {}, "amzn": {}, "dsnp": {}, "nf": {},
+	"zee5": {}, "sonyliv": {}, "hotstar": {}, "aha": {}, "sunnxt": {},
+	"simplysouth": {}, "manoramamax": {}, "jio": {}, "uhd": {}, "hq": {},
+	"hqrip": {}, "webdl": {}, "hdrip": {}, "dvdscr": {}, "hd": {},
+}
+
 // isChannelPrefixWord checks whether a token looks like an uploader/channel name,
 // provided it is NOT present in the user query.
 func isChannelPrefixWord(token string, queryTokens []string) bool {
@@ -512,6 +525,12 @@ func MatchMovie(userQuery string, rel ReleaseMetadata) (bool, float64) {
 				found = true
 				break
 			}
+			// Phonetic equivalence for transliterated variants >= 5 chars (e.g. Dhrishyam <-> Drishyam)
+			if len(qt) >= 5 && len(tt) >= 5 && PhoneticKey(qt) == PhoneticKey(tt) {
+				matchedTitleIndices[i] = struct{}{}
+				found = true
+				break
+			}
 			// Minor spelling mistake tolerance for words >= 4 characters
 			if len(qt) >= 4 && len(tt) >= 4 {
 				maxDist := 1
@@ -554,6 +573,10 @@ func MatchMovie(userQuery string, rel ReleaseMetadata) (bool, float64) {
 		if _, isStop := genericStopwords[tok]; isStop {
 			continue
 		}
+		// Edition/streaming/source release tokens do not identify a different movie
+		if _, isRelease := releaseEditionTokens[tok]; isRelease {
+			continue
+		}
 		// Sequel numbers: if query didn't specify sequel, allowed as franchise match
 		normSeq := normalizeSequelToken(tok)
 		if normSeq == "1" || normSeq == "2" || normSeq == "3" || normSeq == "4" || normSeq == "5" || normSeq == "6" {
@@ -576,6 +599,19 @@ func MatchMovie(userQuery string, rel ReleaseMetadata) (bool, float64) {
 	return true, 0.95
 }
 
+func matchCaptionRelease(query, rawCaption string, matcherFn func(string, ReleaseMetadata) (bool, float64)) (bool, float64) {
+	trimmed := strings.TrimSpace(rawCaption)
+	if trimmed == "" {
+		return false, 0.0
+	}
+	if extracted := strings.TrimSpace(ExtractQueryTitle(trimmed)); extracted != "" && extracted != trimmed {
+		if ok, sc := matcherFn(query, ParseRelease(extracted, query)); ok {
+			return true, sc
+		}
+	}
+	return matcherFn(query, ParseRelease(trimmed, query))
+}
+
 // FilterAndRankStrict takes raw candidate files and returns only strictly matching files,
 // ordered by score descending, then date_saved descending.
 func FilterAndRankStrict(query string, records []MediaFile) []MediaFile {
@@ -593,8 +629,7 @@ func FilterAndRankStrict(query string, records []MediaFile) []MediaFile {
 		rel := ParseRelease(r.FileName, query)
 		isMatch, score := MatchMovie(query, rel)
 		if !isMatch && strings.TrimSpace(r.Caption) != "" {
-			capRel := ParseRelease(r.Caption, query)
-			capMatch, capScore := MatchMovie(query, capRel)
+			capMatch, capScore := matchCaptionRelease(query, r.Caption, MatchMovie)
 			if capMatch {
 				isMatch = true
 				score = capScore - 0.05
@@ -624,4 +659,147 @@ func FilterAndRankStrict(query string, records []MediaFile) []MediaFile {
 		result[i] = m.file
 	}
 	return result
+}
+
+// MatchMovieSoft provides Tier-2 matching when strict MatchMovie yields 0 files.
+// It still enforces sequel isolation, year compatibility, and rejects prefix-fused different titles
+// (e.g. "Vikram" still rejects "Vikramadithyan"), while allowing subtitle or metadata additions
+// (e.g. "Kantara" -> "Kantara A Legend", "Pushpa" -> "Pushpa The Rise", actor/uploader tags).
+func MatchMovieSoft(userQuery string, rel ReleaseMetadata) (bool, float64) {
+	if matched, score := MatchMovie(userQuery, rel); matched {
+		return true, score
+	}
+
+	intent := ParseQueryIntent(userQuery)
+	qTitle := intent.CleanTitle
+	if qTitle == "" {
+		qTitle = userQuery
+	}
+
+	qNorm := NormalizeText(SplitCamelCaseAndNumbers(qTitle))
+	if qNorm == "" {
+		qNorm = NormalizeText(userQuery)
+	}
+	if qNorm == "" {
+		return false, 0.0
+	}
+
+	qTokens := ExtractMeaningfulTokens(qNorm)
+	if len(qTokens) == 0 {
+		qTokens = strings.Fields(qNorm)
+	}
+	if len(qTokens) == 0 || len(rel.TitleTokens) == 0 {
+		return false, 0.0
+	}
+
+	qCompact := stripSequelTerms(NormalizeCompact(qTitle))
+	relCompact := stripSequelTerms(rel.CompactTitle)
+
+	// Guard year compatibility
+	qYear := intent.Year
+	if qYear != 0 && rel.Year != 0 && qYear != rel.Year {
+		return false, 0.0
+	}
+
+	// Guard sequel isolation
+	qSequel := extractSequelNumber(qTokens)
+	if qSequel == "" {
+		qSequel = extractSequelNumber(strings.Fields(qNorm))
+	}
+	relSequel := extractSequelNumber(rel.TitleTokens)
+	if relSequel != "" && qSequel != "" && relSequel != qSequel {
+		return false, 0.0
+	}
+	if qSequel != "" && relSequel == "" {
+		if qCompact == "" || relCompact == "" || !strings.Contains(relCompact, qCompact) {
+			return false, 0.0
+		}
+	}
+
+	// Every meaningful query token must appear cleanly in title tokens (whole token / phonetic / typo, NOT partial compound fusion)
+	matchedCount := 0
+	for _, qt := range qTokens {
+		if len(qTokens) > 1 && normalizeSequelToken(qt) != "" {
+			if normalizeSequelToken(qt) == relSequel {
+				matchedCount++
+				continue
+			}
+		}
+		found := false
+		for _, tt := range rel.TitleTokens {
+			if qt == tt || normalizeSequelToken(qt) != "" && normalizeSequelToken(qt) == normalizeSequelToken(tt) {
+				found = true
+				break
+			}
+			if len(qt) >= 5 && len(tt) >= 5 && PhoneticKey(qt) == PhoneticKey(tt) {
+				found = true
+				break
+			}
+			if len(qt) >= 4 && len(tt) >= 4 && LevenshteinDistance(qt, tt) <= 1 {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false, 0.0
+		}
+		matchedCount++
+	}
+
+	if matchedCount == 0 {
+		return false, 0.0
+	}
+
+	// Score by how closely title tokens cover the candidate title (fewer extra words -> higher score)
+	coverage := float64(matchedCount) / float64(len(rel.TitleTokens))
+	score := 0.65 + coverage*0.23
+	if score > 0.88 {
+		score = 0.88
+	}
+	return true, score
+}
+
+// FilterAndRankSoft performs Tier-2 subtitle/metadata-tolerant ranking across candidates.
+func FilterAndRankSoft(query string, records []MediaFile) []MediaFile {
+	if len(records) == 0 {
+		return nil
+	}
+
+	type scoredItem struct {
+		file  MediaFile
+		score float64
+	}
+	var matched []scoredItem
+	for _, r := range records {
+		rel := ParseRelease(r.FileName, query)
+		isMatch, score := MatchMovieSoft(query, rel)
+		if !isMatch && strings.TrimSpace(r.Caption) != "" {
+			if capMatch, capScore := matchCaptionRelease(query, r.Caption, MatchMovieSoft); capMatch {
+				isMatch = true
+				score = capScore - 0.05
+				if score < 0.1 {
+					score = 0.1
+				}
+			}
+		}
+		if isMatch {
+			matched = append(matched, scoredItem{file: r, score: score})
+		}
+	}
+	if len(matched) == 0 {
+		return nil
+	}
+
+	sort.SliceStable(matched, func(i, j int) bool {
+		if matched[i].score != matched[j].score {
+			return matched[i].score > matched[j].score
+		}
+		return matched[i].file.DateSaved.After(matched[j].file.DateSaved)
+	})
+
+	out := make([]MediaFile, len(matched))
+	for i, m := range matched {
+		out[i] = m.file
+	}
+	return out
 }

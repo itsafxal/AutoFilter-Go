@@ -230,7 +230,7 @@ func (s *Service) SaveMedia(ctx context.Context, media *MediaDetails) error {
 // method selection, and error handling.
 func (s *Service) Deliver(ctx context.Context, chatID int64, identifier string, opts DeliveryOptions) (*DeliveryResult, error) {
 	startTime := time.Now()
-	cleanID := strings.TrimSpace(identifier)
+	cleanID := ResolveShortFileToken(strings.TrimSpace(identifier))
 
 	if !validIdentifierRegex.MatchString(cleanID) {
 		s.logger.Warn("delivery rejected: invalid identifier format",

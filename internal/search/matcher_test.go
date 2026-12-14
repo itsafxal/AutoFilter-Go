@@ -512,3 +512,25 @@ func TestFilterAndRankStrict(t *testing.T) {
 		t.Errorf("expected episodes 12 and 11, got %v and %v", seriesFiltered[0].FileID, seriesFiltered[1].FileID)
 	}
 }
+
+func TestMatchMovie_ReleaseEditionTokens(t *testing.T) {
+	vikramFiles := []string{
+		"Vikram 2022 Uncut Extended 1080p AMZN WEB-DL.mkv",
+		"[Hotstar] Vikram 2022 IMAX Remastered HQ.mkv",
+	}
+	for _, fn := range vikramFiles {
+		if matched, _ := MatchMovie("Vikram", fn); !matched {
+			t.Errorf("expected release/edition file %q to match query 'Vikram'", fn)
+		}
+	}
+
+	leoFiles := []string{
+		"Leo 2023 PreDVD HDRip Tamil.mkv",
+		"Leo 2023 Unrated Directors Cut 4K.mkv",
+	}
+	for _, fn := range leoFiles {
+		if matched, _ := MatchMovie("Leo", fn); !matched {
+			t.Errorf("expected release/edition file %q to match query 'Leo'", fn)
+		}
+	}
+}

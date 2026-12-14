@@ -15,6 +15,7 @@ import (
 	"github.com/itsafxal/AutoFilter-Go/internal/gfilter"
 	"github.com/itsafxal/AutoFilter-Go/internal/plugins"
 	"github.com/itsafxal/AutoFilter-Go/internal/search"
+	"github.com/itsafxal/AutoFilter-Go/internal/settings"
 )
 
 func TestAutofilterPlugin_Structure(t *testing.T) {
@@ -1001,5 +1002,89 @@ func TestAutofilter_GlobalFilterPriority(t *testing.T) {
 	_ = p.HandleTextMessage(mMis)
 	if mockGF.executedCount != priorCount {
 		t.Errorf("Expected Global Filter to NOT execute for 'Vikram Movie', but count increased to %d", mockGF.executedCount)
+	}
+}
+
+func TestAutofilter_RecoverSession_PremiumEmojiTags(t *testing.T) {
+	plugin := &Plugin{}
+	msg := &telegram.NewMessage{
+		Chat: &telegram.ChatObj{ID: -100998877},
+		Message: &telegram.MessageObj{
+			Message: "𝗛𝗘𝗬 <emoji id=\"5359480391922436153\">👋</emoji> Alice <emoji id=\"5406745015365943482\">🫶</emoji>\n" +
+				"<emoji id=\"5433653135799228968\">📁</emoji> Query : Vikram (MALAYALAM - 1080P)\n" +
+				"<emoji id=\"5418276511530836156\">🗓️</emoji> Page No › 2",
+		},
+	}
+
+	sess := plugin.recoverSessionFromMessage(msg, 4242)
+	if sess == nil {
+		t.Fatalf("expected session to be recovered from premium emoji message")
+	}
+	if sess.Query != "Vikram" {
+		t.Errorf("expected query 'Vikram', got %q", sess.Query)
+	}
+	if sess.Language != "malayalam" || sess.Quality != "1080p" {
+		t.Errorf("expected filter malayalam/1080p, got %q/%q", sess.Language, sess.Quality)
+	}
+	if sess.UserMention != "Alice" {
+		t.Errorf("expected recovered user mention 'Alice', got %q", sess.UserMention)
+	}
+}
+
+func TestAutofilter_ListAndLinkDisplayModes(t *testing.T) {
+	tempDir := t.TempDir()
+	dbPath := filepath.Join(tempDir, "test_modes.sqlite3")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	dbMgr := database.NewDatabaseManager(&config.Config{SQLiteDBPath: dbPath}, logger)
+	if err := dbMgr.Init(context.Background()); err != nil {
+		t.Fatalf("failed to init db: %v", err)
+	}
+	defer dbMgr.Close()
+
+	settingsSvc := settings.NewService(dbMgr.SQLManager().DB, nil, logger)
+	plugin := New(&plugins.AppContext{
+		Config:   &config.Config{},
+		BotUser:  &telegram.UserObj{ID: 1, FirstName: "MovieBot", Username: "movie_test_bot"},
+		Settings: settingsSvc,
+	})
+
+	res := &search.SearchResult{
+		Query:      "Vikram",
+		Page:       1,
+		TotalPages: 1,
+		Total:      2,
+		Files: []search.MediaFile{
+			{FileID: "fid_1", FileName: "Vikram.2022.Tamil.1080p.mkv", Size: "2.1 GB"},
+			{FileID: "fid_2", FileName: "Vikram.2022.Malayalam.720p.mkv", Size: "1.2 GB"},
+		},
+	}
+
+	// 1. Test List Mode
+	gsList := settings.DefaultGroupSettings(-100777)
+	gsList.ResultMode = settings.ModeList
+	_ = settingsSvc.SaveGroupSettings(context.Background(), gsList)
+
+	listText, listKB := plugin.renderResultForChat(-100777, nil, "User", "Vikram", res, "k1", false, false)
+	if !strings.Contains(listText, "<b>1.</b>") || !strings.Contains(listText, "<b>2.</b>") {
+		t.Errorf("expected numbered items in List Mode, got:\n%s", listText)
+	}
+	// Rows: filter row, numbered row [1, 2], nav row
+	if listKB == nil || len(listKB.Rows) != 3 || len(listKB.Rows[1].Buttons) != 2 {
+		t.Fatalf("expected compact numeric row with 2 buttons in List Mode, got %+v", listKB)
+	}
+
+	// 2. Test Link Mode
+	gsLink := settings.DefaultGroupSettings(-100888)
+	gsLink.ResultMode = settings.ModeLink
+	_ = settingsSvc.SaveGroupSettings(context.Background(), gsLink)
+
+	linkText, linkKB := plugin.renderResultForChat(-100888, nil, "User", "Vikram", res, "k2", false, false)
+	if !strings.Contains(linkText, "https://t.me/movie_test_bot?start=file_fid_1") {
+		t.Errorf("expected clickable deep-link URL in Link Mode, got:\n%s", linkText)
+	}
+	// Rows: filter row, nav row (no file buttons)
+	if linkKB == nil || len(linkKB.Rows) != 2 {
+		t.Fatalf("expected 2 rows (filter + nav) in Link Mode, got %+v", linkKB)
 	}
 }

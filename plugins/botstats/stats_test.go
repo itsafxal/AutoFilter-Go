@@ -102,6 +102,23 @@ func TestStatsPlugin_FormatMessage_Blocked(t *testing.T) {
 	}
 }
 
+func TestStatsPlugin_FormatMessage_Runtime(t *testing.T) {
+	sampleStats := BotStats{
+		TotalFiles: 100,
+		MemAllocMB: 42.5,
+		MemSysMB:   96.0,
+		Goroutines: 18,
+	}
+
+	msg := FormatStatsMessage(sampleStats)
+	if !strings.Contains(msg, "42.5 / 96.0") {
+		t.Errorf("expected RAM metrics in runtime section, got: %s", msg)
+	}
+	if !strings.Contains(msg, "18") {
+		t.Errorf("expected goroutines count in runtime section, got: %s", msg)
+	}
+}
+
 func TestStatsPlugin_BuildStatsContent(t *testing.T) {
 	appCtx := &plugins.AppContext{}
 	p := New(appCtx)

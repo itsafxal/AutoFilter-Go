@@ -7,12 +7,13 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 
+	"github.com/itsafxal/AutoFilter-Go/internal/cache"
 	"github.com/itsafxal/AutoFilter-Go/internal/database"
 	appsql "github.com/itsafxal/AutoFilter-Go/internal/database/sql"
+	"golang.org/x/sync/singleflight"
 )
 
 // SearchService defines the contract for movie search and suggestion queries.
@@ -26,8 +27,11 @@ type SearchService interface {
 type Service struct {
 	dbManager   *database.DatabaseManager
 	logger      *slog.Logger
-	resultCache *lruCache
-	sugCache    *lruCache
+	resultCache *cache.Cache[string, *SearchResult]
+	sugCache    *cache.Cache[string, []string]
+	sfGroup     singleflight.Group
+	imdb        *imdbSuggester
+	imdbEnabled bool
 }
 
 // NewService creates a new SearchService instance.
@@ -35,8 +39,33 @@ func NewService(dbManager *database.DatabaseManager, logger *slog.Logger) *Servi
 	return &Service{
 		dbManager:   dbManager,
 		logger:      logger,
-		resultCache: newLRUCache(500, 5*time.Minute),
-		sugCache:    newLRUCache(300, 10*time.Minute),
+		resultCache: cache.New[string, *SearchResult](350, 5*time.Minute),
+		sugCache:    cache.New[string, []string](300, 10*time.Minute),
+		imdb:        newIMDbSuggester(),
+		imdbEnabled: true,
+	}
+}
+
+// ClearCache flushes cached search results, suggestions, and IMDb corrections.
+func (s *Service) ClearCache() {
+	if s == nil {
+		return
+	}
+	if s.resultCache != nil {
+		s.resultCache.Clear()
+	}
+	if s.sugCache != nil {
+		s.sugCache.Clear()
+	}
+	if s.imdb != nil && s.imdb.cache != nil {
+		s.imdb.cache.Clear()
+	}
+}
+
+// SetIMDbEnabled toggles Tier-3 IMDb spelling auto-correction.
+func (s *Service) SetIMDbEnabled(enabled bool) {
+	if s != nil {
+		s.imdbEnabled = enabled
 	}
 }
 
@@ -71,10 +100,34 @@ func (s *Service) Search(ctx context.Context, query string, limit, offset int, f
 	}
 
 	cacheKey := fmt.Sprintf("%s:%d:%d:%s:%s", norm, limit, offset, strings.ToLower(filter.Language), strings.ToLower(filter.Quality))
-	if val, ok := s.resultCache.get(cacheKey); ok {
-		if res, ok := val.(*SearchResult); ok {
+	if res, ok := s.resultCache.Get(cacheKey); ok && res != nil {
+		return res, nil
+	}
+
+	val, err, _ := s.sfGroup.Do(cacheKey, func() (any, error) {
+		if res, ok := s.resultCache.Get(cacheKey); ok && res != nil {
 			return res, nil
 		}
+		execCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+		defer cancel()
+		return s.executeSearch(execCtx, query, searchTitle, norm, cacheKey, limit, offset, filter, true)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if res, ok := val.(*SearchResult); ok {
+		return res, nil
+	}
+	return &SearchResult{Query: query}, nil
+}
+
+func (s *Service) executeSearch(ctx context.Context, query, searchTitle, norm, cacheKey string, limit, offset int, filter SearchFilter, allowIMDb bool) (*SearchResult, error) {
+	intent := ParseQueryIntent(query)
+	if filter.Language == "" && intent.Language != "" {
+		filter.Language = intent.Language
+	}
+	if filter.Quality == "" && intent.Quality != "" {
+		filter.Quality = intent.Quality
 	}
 
 	splitQuery := SplitCamelCaseAndNumbers(searchTitle)
@@ -97,7 +150,8 @@ func (s *Service) Search(ctx context.Context, query string, limit, offset int, f
 		return nil, fmt.Errorf("sqlite database is not initialized")
 	}
 
-	const maxCandidates = 1000
+	const maxCandidates = 500
+	matchTier := "strict"
 
 	candidatesMap := make(map[string]MediaFile)
 	addCandidates := func(recs []MediaFile) {
@@ -135,12 +189,21 @@ func (s *Service) Search(ctx context.Context, query string, limit, offset int, f
 		}
 	}
 
-	// 1. Primary ultra-fast candidate query on file_name using FTS5 trigram index with split tokens
-	ftsSQL, ftsArgs, canUseFTS := s.buildFTSQuery(tokens, filter, maxCandidates, 0)
-	if canUseFTS {
-		recs, _, _ := s.queryRows(ctx, db, ftsSQL, ftsArgs, maxCandidates)
+	// 0. Boundary-first FTS5 query so short common words ("Leo", "King") aren't crowded out by substring matches
+	if bSQL, bArgs, canB := s.buildBoundaryFTSQuery(tokens, maxCandidates, 0); canB {
+		recs, _, _ := s.queryRows(ctx, db, bSQL, bArgs, maxCandidates)
 		addCandidates(recs)
 		evaluate()
+	}
+
+	// 1. Primary ultra-fast candidate query across file_name+caption using FTS5 trigram index
+	if len(matchedFiles) == 0 {
+		ftsSQL, ftsArgs, canUseFTS := s.buildFTSQuery(tokens, filter, maxCandidates, 0)
+		if canUseFTS {
+			recs, _, _ := s.queryRows(ctx, db, ftsSQL, ftsArgs, maxCandidates)
+			addCandidates(recs)
+			evaluate()
+		}
 	}
 
 	// 1b. If no matching files yet, and norm is different from normSplit, try FTS on norm tokens
@@ -164,7 +227,15 @@ func (s *Service) Search(ctx context.Context, query string, limit, offset int, f
 		}
 	}
 
-	// 2. Fallback to LIKE query on file_name if no matching files yet
+	// 2. Boundary-aware LIKE query (crucial for <= 2-char titles like "Up", "96", "PK", "It")
+	if len(matchedFiles) == 0 {
+		bLikeSQL, bLikeArgs := s.buildBoundaryLikeQuery(tokens, maxCandidates, 0, false)
+		recs, _, _ := s.queryRows(ctx, db, bLikeSQL, bLikeArgs, maxCandidates)
+		addCandidates(recs)
+		evaluate()
+	}
+
+	// 2a. Broad LIKE query on file_name if still no matching files
 	if len(matchedFiles) == 0 {
 		likeSQL, likeArgs := s.buildLikeQuery(tokens, filter, maxCandidates, 0, false)
 		recs, _, _ := s.queryRows(ctx, db, likeSQL, likeArgs, maxCandidates)
@@ -172,58 +243,124 @@ func (s *Service) Search(ctx context.Context, query string, limit, offset int, f
 		evaluate()
 	}
 
-	// 2b. Acronym LIKE query (%k%g%f%)
-	if len(matchedFiles) == 0 && len(tokens) > 1 {
-		allSingle := true
-		for _, tok := range tokens {
-			if len(tok) > 1 {
-				allSingle = false
-				break
+	// 2b. Acronym LIKE query for spaced/dotted acronyms ("k g f" or compact "kgf"/"pk" -> "K.G.F", "P.K")
+	if len(matchedFiles) == 0 {
+		var acroPatterns []string
+		if len(tokens) > 1 {
+			allSingle := true
+			for _, tok := range tokens {
+				if len([]rune(tok)) > 1 {
+					allSingle = false
+					break
+				}
+			}
+			if allSingle {
+				acroPatterns = append(acroPatterns, "%"+strings.Join(tokens, "%")+"%")
+			}
+		} else if len(compact) >= 2 && len(compact) <= 6 {
+			isAllASCIILetters := true
+			letters := make([]string, 0, len(compact))
+			for _, ch := range compact {
+				if ch < 'a' || ch > 'z' {
+					isAllASCIILetters = false
+					break
+				}
+				letters = append(letters, string(ch))
+			}
+			if isAllASCIILetters {
+				acroPatterns = append(acroPatterns,
+					"%"+strings.Join(letters, ".")+"%",
+					"%"+strings.Join(letters, " ")+"%",
+					"%"+strings.Join(letters, `\_`)+"%",
+					"%"+strings.Join(letters, "-")+"%",
+				)
 			}
 		}
-		if allSingle {
-			acroPattern := "%" + strings.Join(tokens, "%") + "%"
-			acroSQL := `
+		if len(acroPatterns) > 0 {
+			var patClauses []string
+			var acroArgs []any
+			for _, p := range acroPatterns {
+				patClauses = append(patClauses, `(file_name LIKE ? ESCAPE '\' OR COALESCE(caption,'') LIKE ? ESCAPE '\')`)
+				acroArgs = append(acroArgs, p, p)
+			}
+			acroSQL := fmt.Sprintf(`
 				SELECT file_id, file_ref, file_name, file_size, size, file_type, mime_type, caption, date_saved
 				FROM media
-				WHERE file_name LIKE ?
+				WHERE %s
 				ORDER BY +date_saved DESC
 				LIMIT ? OFFSET 0;
-			`
-			recs, _, _ := s.queryRows(ctx, db, acroSQL, []any{acroPattern, maxCandidates}, maxCandidates)
+			`, strings.Join(patClauses, " OR "))
+			acroArgs = append(acroArgs, maxCandidates)
+			recs, _, _ := s.queryRows(ctx, db, acroSQL, acroArgs, maxCandidates)
 			addCandidates(recs)
 			evaluate()
 		}
 	}
 
-	// 2c. Prefix Trigram query for minor typos (e.g. "Inceptin" -> query "incep")
+	// 2c. Prefix & Phonetic Trigram query for minor typos/transliterations (e.g. "Inceptin" -> "incep", "dhrishyam" -> "dri")
 	if len(matchedFiles) == 0 {
+		seenPrefixes := make(map[string]struct{})
+		var candidatesToTry []string
 		for _, tok := range tokens {
 			if len(tok) >= 5 {
-				prefix := tok[:4]
-				if pSQL, pArgs, canP := s.buildFTSQuery([]string{prefix}, filter, 300, 0); canP {
-					recs, _, _ := s.queryRows(ctx, db, pSQL, pArgs, 300)
-					addCandidates(recs)
-					evaluate()
-					if len(matchedFiles) > 0 {
-						break
-					}
+				p := tok[:4]
+				if _, ok := seenPrefixes[p]; !ok {
+					seenPrefixes[p] = struct{}{}
+					candidatesToTry = append(candidatesToTry, p)
+				}
+			}
+			if pk := PhoneticKey(tok); len(pk) >= 3 && pk != tok {
+				p := pk
+				if len(p) > 4 {
+					p = p[:4]
+				} else if len(p) >= 3 {
+					p = p[:3]
+				}
+				if _, ok := seenPrefixes[p]; !ok {
+					seenPrefixes[p] = struct{}{}
+					candidatesToTry = append(candidatesToTry, p)
+				}
+			}
+		}
+		for _, prefix := range candidatesToTry {
+			if pSQL, pArgs, canP := s.buildFTSQuery([]string{prefix}, filter, 300, 0); canP {
+				recs, _, _ := s.queryRows(ctx, db, pSQL, pArgs, 300)
+				addCandidates(recs)
+				evaluate()
+				if len(matchedFiles) > 0 {
+					break
 				}
 			}
 		}
 	}
 
-	// 3. Fallback to caption ONLY for general searches without specific language/quality filter
-	if len(matchedFiles) == 0 && filter.Language == "" && filter.Quality == "" {
-		capSQL, capArgs := s.buildLikeQuery(tokens, filter, maxCandidates, 0, true)
-		recs, _, _ := s.queryRows(ctx, db, capSQL, capArgs, maxCandidates)
+	// 2d. Targeted SQL filter fallback when strict matches exist overall, yet >500 unfiltered candidates excluded the requested language/quality
+	if len(matchedFiles) == 0 && len(allStrictFiles) > 0 && (filter.Language != "" || filter.Quality != "") {
+		if tSQL, tArgs, ok := s.buildFilteredFTSQuery(tokens, filter, maxCandidates); ok {
+			recs, _, _ := s.queryRows(ctx, db, tSQL, tArgs, maxCandidates)
+			addCandidates(recs)
+			evaluate()
+		}
+	}
+
+	// 3. Fallback to caption (boundary + broad) if no strict title matches yet
+	if len(matchedFiles) == 0 && len(allStrictFiles) == 0 {
+		bCapSQL, bCapArgs := s.buildBoundaryLikeQuery(tokens, maxCandidates, 0, true)
+		recs, _, _ := s.queryRows(ctx, db, bCapSQL, bCapArgs, maxCandidates)
 		addCandidates(recs)
 		evaluate()
+		if len(matchedFiles) == 0 && len(allStrictFiles) == 0 {
+			capSQL, capArgs := s.buildLikeQuery(tokens, filter, maxCandidates, 0, true)
+			recs, _, _ = s.queryRows(ctx, db, capSQL, capArgs, maxCandidates)
+			addCandidates(recs)
+			evaluate()
+		}
 	}
 
 	// 4. Fallback to authoritative MongoDB media shards if SQLite returned no matches
-	// (e.g. during background migration, when sync is disabled, or for newly indexed media)
-	if len(matchedFiles) == 0 && s.dbManager != nil && s.dbManager.MongoMediaRepo() != nil {
+	// OR while initial background sync is still populating SQLite.
+	syncIncomplete := s.dbManager != nil && !s.dbManager.IsSyncComplete()
+	if (len(matchedFiles) == 0 || (syncIncomplete && len(matchedFiles) < limit)) && s.dbManager != nil && s.dbManager.MongoMediaRepo() != nil {
 		mongoDocs, mErr := s.dbManager.MongoMediaRepo().Search(ctx, searchTitle, 100)
 		if (mErr != nil || len(mongoDocs) == 0) && searchTitle != query {
 			mongoDocs, mErr = s.dbManager.MongoMediaRepo().Search(ctx, query, 100)
@@ -279,6 +416,49 @@ func (s *Service) Search(ctx context.Context, query string, limit, offset int, f
 		}
 	}
 
+	// Tier 2: Soft / subtitle-tolerant match ONLY when Tier 1 found zero matching titles
+	if len(allStrictFiles) == 0 && len(candidatesMap) > 0 {
+		candidateRecords := make([]MediaFile, 0, len(candidatesMap))
+		for _, rec := range candidatesMap {
+			candidateRecords = append(candidateRecords, rec)
+		}
+		softFiles := FilterAndRankSoft(searchTitle, candidateRecords)
+		if len(softFiles) == 0 && searchTitle != query {
+			softFiles = FilterAndRankSoft(query, candidateRecords)
+		}
+		if len(softFiles) > 0 {
+			matchTier = "soft"
+			allStrictFiles = softFiles
+			matchedFiles = softFiles
+			if filter.Language != "" || filter.Quality != "" {
+				matchedFiles = FilterByMediaFilter(softFiles, filter)
+			}
+		}
+	}
+
+	// Tier 3: IMDb live spelling auto-correction ONLY when Tier 1 + Tier 2 found zero matching titles
+	if len(allStrictFiles) == 0 && allowIMDb && s.imdbEnabled && s.imdb != nil && len(norm) >= 4 {
+		imdbTitles := s.imdb.SuggestTitles(ctx, searchTitle, 3)
+		for _, candTitle := range imdbTitles {
+			candNorm := NormalizeText(candTitle)
+			if candNorm == "" || candNorm == norm {
+				continue
+			}
+			if ComputeSimilarity(norm, candNorm) < 0.50 {
+				continue
+			}
+			corrRes, corrErr := s.executeSearch(ctx, candTitle, candTitle, candNorm, "", limit, offset, filter, false)
+			if corrErr == nil && corrRes != nil && len(corrRes.Files) > 0 {
+				corrRes.CorrectedFrom = query
+				corrRes.MatchTier = "imdb"
+				if cacheKey != "" {
+					s.resultCache.Set(cacheKey, corrRes)
+				}
+				return corrRes, nil
+			}
+		}
+	}
+
 	// If no records found
 	if len(matchedFiles) == 0 {
 		if len(allStrictFiles) > 0 && filter.Language != "" {
@@ -299,7 +479,7 @@ func (s *Service) Search(ctx context.Context, query string, limit, offset int, f
 				LanguageMatched:    false,
 				AvailableLanguages: availLangs,
 			}
-			s.resultCache.set(cacheKey, res)
+			s.resultCache.Set(cacheKey, res)
 			return res, nil
 		}
 
@@ -316,7 +496,7 @@ func (s *Service) Search(ctx context.Context, query string, limit, offset int, f
 			RequestedLanguage: filter.Language,
 			LanguageMatched:   false,
 		}
-		s.resultCache.set(cacheKey, emptyRes)
+		s.resultCache.Set(cacheKey, emptyRes)
 		return emptyRes, nil
 	}
 
@@ -365,8 +545,11 @@ func (s *Service) Search(ctx context.Context, query string, limit, offset int, f
 		RequestedLanguage:  filter.Language,
 		LanguageMatched:    true,
 		AvailableLanguages: availLangs,
+		MatchTier:          matchTier,
 	}
-	s.resultCache.set(cacheKey, result)
+	if cacheKey != "" {
+		s.resultCache.Set(cacheKey, result)
+	}
 	return result, nil
 }
 
@@ -413,6 +596,117 @@ func (s *Service) queryRows(ctx context.Context, db *sql.DB, query string, args 
 	return records, hasNext, nil
 }
 
+func escapeLikeLiteral(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
+func buildBoundaryCondition(colExpr, token string) (string, []any) {
+	clause := fmt.Sprintf(
+		"(LOWER(%s) LIKE ? ESCAPE '\\' OR LOWER(%s) LIKE ? ESCAPE '\\' OR LOWER(%s) LIKE ? ESCAPE '\\' OR "+
+			"LOWER(%s) LIKE ? ESCAPE '\\' OR LOWER(%s) LIKE ? ESCAPE '\\' OR LOWER(%s) LIKE ? ESCAPE '\\' OR "+
+			"LOWER(%s) LIKE ? ESCAPE '\\' OR LOWER(%s) LIKE ? ESCAPE '\\' OR LOWER(%s) LIKE ? ESCAPE '\\' OR "+
+			"LOWER(%s) LIKE ? ESCAPE '\\' OR LOWER(%s) LIKE ? ESCAPE '\\' OR LOWER(%s) LIKE ? ESCAPE '\\')",
+		colExpr, colExpr, colExpr, colExpr, colExpr, colExpr,
+		colExpr, colExpr, colExpr, colExpr, colExpr, colExpr,
+	)
+	t := escapeLikeLiteral(strings.ToLower(token))
+	args := []any{
+		t + " %",
+		t + ".%",
+		t + `\_%`,
+		"% " + t + " %",
+		"% " + t + ".%",
+		"% " + t + `\_%`,
+		"%." + t + ".%",
+		`%\_` + t + " %",
+		`%\_` + t + ".%",
+		`%\_` + t + `\_%`,
+		"%-" + t + "-%",
+		"%[" + t + "]%",
+	}
+	// Also keep "(token)" boundary match
+	clause = strings.TrimSuffix(clause, ")") + fmt.Sprintf(" OR LOWER(%s) LIKE ? ESCAPE '\\')", colExpr)
+	args = append(args, "%("+t+")%")
+	return clause, args
+}
+
+func (s *Service) buildBoundaryFTSQuery(tokens []string, limitPlusOne, offset int) (string, []any, bool) {
+	var ftsTokens []string
+	var boundaryTargets []string
+
+	for _, token := range tokens {
+		clean := strings.TrimSpace(token)
+		if len(clean) >= 3 {
+			escaped := strings.ReplaceAll(clean, `"`, `""`)
+			ftsTokens = append(ftsTokens, fmt.Sprintf("%q", escaped))
+			if len(clean) <= 5 {
+				boundaryTargets = append(boundaryTargets, clean)
+			}
+		}
+	}
+
+	if len(ftsTokens) == 0 || len(boundaryTargets) == 0 {
+		return "", nil, false
+	}
+
+	var args []any
+	args = append(args, strings.Join(ftsTokens, " AND "))
+
+	var boundaryClauses []string
+	for _, tok := range boundaryTargets {
+		c1, a1 := buildBoundaryCondition("m.file_name", tok)
+		c2, a2 := buildBoundaryCondition("COALESCE(m.caption,'')", tok)
+		boundaryClauses = append(boundaryClauses, "("+c1+" OR "+c2+")")
+		args = append(args, a1...)
+		args = append(args, a2...)
+	}
+
+	query := fmt.Sprintf(`
+		SELECT m.file_id, m.file_ref, m.file_name, m.file_size, m.size, m.file_type, m.mime_type, m.caption, m.date_saved
+		FROM media_fts f
+		JOIN media m ON m.rowid = f.rowid
+		WHERE media_fts MATCH ?
+		AND %s
+		ORDER BY bm25(media_fts), +m.date_saved DESC
+		LIMIT ? OFFSET ?;
+	`, strings.Join(boundaryClauses, " AND "))
+
+	args = append(args, limitPlusOne, offset)
+	return query, args, true
+}
+
+func (s *Service) buildBoundaryLikeQuery(tokens []string, limitPlusOne, offset int, searchCaption bool) (string, []any) {
+	col := "file_name"
+	if searchCaption {
+		col = "COALESCE(caption,'')"
+	}
+
+	var clauses []string
+	var args []any
+	for _, tok := range tokens {
+		c, a := buildBoundaryCondition(col, tok)
+		clauses = append(clauses, c)
+		args = append(args, a...)
+	}
+
+	whereClause := "1=1"
+	if len(clauses) > 0 {
+		whereClause = strings.Join(clauses, " AND ")
+	}
+
+	query := fmt.Sprintf(`
+		SELECT file_id, file_ref, file_name, file_size, size, file_type, mime_type, caption, date_saved
+		FROM media
+		WHERE %s
+		ORDER BY +date_saved DESC
+		LIMIT ? OFFSET ?;
+	`, whereClause)
+
+	args = append(args, limitPlusOne, offset)
+	return query, args
+}
+
 func (s *Service) buildFTSQuery(tokens []string, filter SearchFilter, limitPlusOne, offset int) (string, []any, bool) {
 	var ftsTokens []string
 	var shortTokens []string
@@ -439,19 +733,23 @@ func (s *Service) buildFTSQuery(tokens []string, filter SearchFilter, limitPlusO
 
 	for _, token := range shortTokens {
 		if len(token) == 1 && unicode.IsDigit(rune(token[0])) {
-			whereConditions = append(whereConditions, "(m.file_name LIKE ? OR m.file_name LIKE ? OR m.file_name LIKE ? OR m.file_name LIKE ?)")
+			whereConditions = append(whereConditions,
+				`(m.file_name LIKE ? OR m.file_name LIKE ? OR m.file_name LIKE ? OR m.file_name LIKE ? ESCAPE '\' OR m.file_name LIKE ? OR COALESCE(m.caption,'') LIKE ?)`)
 			args = append(args,
 				"%."+token+".%",
 				"% "+token+" %",
 				"%-"+token+"-%",
+				`%\_`+token+`\_%`,
+				"%"+token+"%",
 				"%"+token+"%",
 			)
 		} else if token == "am" || token == "im" || token == "m" {
-			whereConditions = append(whereConditions, "(m.file_name LIKE ? OR m.file_name LIKE ? OR m.file_name LIKE ? OR m.file_name LIKE ?)")
-			args = append(args, "%am%", "%im%", "%i'm%", "%i m%")
+			whereConditions = append(whereConditions,
+				"(m.file_name LIKE ? OR m.file_name LIKE ? OR m.file_name LIKE ? OR m.file_name LIKE ? OR COALESCE(m.caption,'') LIKE ? OR COALESCE(m.caption,'') LIKE ?)")
+			args = append(args, "%am%", "%im%", "%i'm%", "%i m%", "%am%", "%im%")
 		} else {
-			whereConditions = append(whereConditions, "m.file_name LIKE ?")
-			args = append(args, "%"+token+"%")
+			whereConditions = append(whereConditions, "(m.file_name LIKE ? OR COALESCE(m.caption,'') LIKE ?)")
+			args = append(args, "%"+token+"%", "%"+token+"%")
 		}
 	}
 
@@ -466,11 +764,55 @@ func (s *Service) buildFTSQuery(tokens []string, filter SearchFilter, limitPlusO
 		JOIN media m ON m.rowid = f.rowid
 		WHERE media_fts MATCH ?
 		%s
-		ORDER BY +m.date_saved DESC
+		ORDER BY bm25(media_fts), +m.date_saved DESC
 		LIMIT ? OFFSET ?;
 	`, extraWhere)
 
 	args = append(args, limitPlusOne, offset)
+	return query, args, true
+}
+
+func (s *Service) buildFilteredFTSQuery(tokens []string, filter SearchFilter, limit int) (string, []any, bool) {
+	var ftsTokens []string
+	for _, token := range tokens {
+		clean := strings.TrimSpace(token)
+		if len(clean) >= 3 {
+			escaped := strings.ReplaceAll(clean, `"`, `""`)
+			ftsTokens = append(ftsTokens, fmt.Sprintf("%q", escaped))
+		}
+	}
+	if len(ftsTokens) == 0 {
+		return "", nil, false
+	}
+
+	var whereConditions []string
+	args := []any{strings.Join(ftsTokens, " AND ")}
+
+	if filter.Language != "" {
+		lc, la := buildLanguageCondition("m", filter.Language)
+		whereConditions = append(whereConditions, lc)
+		args = append(args, la...)
+	}
+	if filter.Quality != "" {
+		qc, qa := buildQualityCondition("m", filter.Quality)
+		whereConditions = append(whereConditions, qc)
+		args = append(args, qa...)
+	}
+	if len(whereConditions) == 0 {
+		return "", nil, false
+	}
+
+	query := fmt.Sprintf(`
+		SELECT m.file_id, m.file_ref, m.file_name, m.file_size, m.size, m.file_type, m.mime_type, m.caption, m.date_saved
+		FROM media_fts f
+		JOIN media m ON m.rowid = f.rowid
+		WHERE media_fts MATCH ?
+		AND %s
+		ORDER BY bm25(media_fts), +m.date_saved DESC
+		LIMIT ? OFFSET 0;
+	`, strings.Join(whereConditions, " AND "))
+
+	args = append(args, limit)
 	return query, args, true
 }
 
@@ -528,10 +870,8 @@ func (s *Service) GetSuggestions(ctx context.Context, query string, limit int) (
 		limit = 5
 	}
 
-	if val, ok := s.sugCache.get(norm); ok {
-		if sugs, ok := val.([]string); ok {
-			return sugs, nil
-		}
+	if sugs, ok := s.sugCache.Get(norm); ok {
+		return sugs, nil
 	}
 
 	db := s.dbManager.SQLManager().DB()
@@ -547,78 +887,102 @@ func (s *Service) GetSuggestions(ctx context.Context, query string, limit int) (
 		return nil, nil
 	}
 
-	// 1. Fast FTS5 trigram candidate query
+	// 1. Fast FTS5 trigram candidate query (uses both original tokens and phonetic prefixes across file_name + caption)
 	var ftsSugs []string
-	for _, tok := range tokens {
-		if len(tok) >= 3 {
-			escaped := strings.ReplaceAll(tok, `"`, `""`)
-			ftsSugs = append(ftsSugs, fmt.Sprintf("%q", escaped))
+	ftsSeen := make(map[string]struct{})
+	addFTSTerm := func(term string) {
+		if len(term) < 3 {
+			return
 		}
-		if len(tok) >= 4 {
-			escaped := strings.ReplaceAll(tok[:3], `"`, `""`)
-			ftsSugs = append(ftsSugs, fmt.Sprintf("%q", escaped))
+		if _, ok := ftsSeen[term]; ok {
+			return
 		}
+		ftsSeen[term] = struct{}{}
+		escaped := strings.ReplaceAll(term, `"`, `""`)
+		ftsSugs = append(ftsSugs, fmt.Sprintf("%q", escaped))
 	}
-
-	if len(ftsSugs) > 0 {
-		ftsMatch := strings.Join(ftsSugs, " OR ")
-		ftsQuery := `
-			SELECT DISTINCT m.file_name
-			FROM media_fts f
-			JOIN media m ON m.rowid = f.rowid
-			WHERE media_fts MATCH ?
-			ORDER BY +m.date_saved DESC
-			LIMIT 60;
-		`
-		if rows, err := db.QueryContext(ctx, ftsQuery, ftsMatch); err == nil {
-			suggestions := s.rankCandidateSuggestions(rows, norm, limit)
-			_ = rows.Close()
-			if len(suggestions) > 0 {
-				s.sugCache.set(norm, suggestions)
-				return suggestions, nil
+	for _, tok := range tokens {
+		addFTSTerm(tok)
+		if len(tok) >= 4 {
+			addFTSTerm(tok[:3])
+		}
+		if pk := PhoneticKey(tok); len(pk) >= 3 && pk != tok {
+			addFTSTerm(pk)
+			if len(pk) >= 4 {
+				addFTSTerm(pk[:3])
 			}
 		}
 	}
 
-	// 2. Fallback to LIKE candidate query with disabled index on ORDER BY
-	var orClauses []string
-	var candidateArgs []any
-	for _, tok := range tokens {
-		if len(tok) >= 3 {
-			orClauses = append(orClauses, "file_name LIKE ?")
-			candidateArgs = append(candidateArgs, "%"+tok+"%")
+	var suggestions []string
+
+	if len(ftsSugs) > 0 {
+		ftsMatch := strings.Join(ftsSugs, " OR ")
+		ftsQuery := `
+			SELECT DISTINCT m.file_name, COALESCE(m.caption,'')
+			FROM media_fts f
+			JOIN media m ON m.rowid = f.rowid
+			WHERE media_fts MATCH ?
+			ORDER BY bm25(media_fts), +m.date_saved DESC
+			LIMIT 250;
+		`
+		if rows, err := db.QueryContext(ctx, ftsQuery, ftsMatch); err == nil {
+			suggestions = s.rankCandidateSuggestions(rows, norm, limit)
+			_ = rows.Close()
 		}
-		if len(tok) >= 4 {
-			orClauses = append(orClauses, "file_name LIKE ?")
-			candidateArgs = append(candidateArgs, "%"+tok[:3]+"%")
+	}
+
+	// 2. Fallback to LIKE candidate query across both file_name and caption
+	if len(suggestions) == 0 {
+		var orClauses []string
+		var candidateArgs []any
+		likeSeen := make(map[string]struct{})
+		addLikeTerm := func(term string) {
+			if _, ok := likeSeen[term]; ok {
+				return
+			}
+			likeSeen[term] = struct{}{}
+			orClauses = append(orClauses, "(file_name LIKE ? OR COALESCE(caption,'') LIKE ?)")
+			pat := "%" + term + "%"
+			candidateArgs = append(candidateArgs, pat, pat)
+		}
+
+		for _, tok := range tokens {
+			if len(tok) >= 3 {
+				addLikeTerm(tok)
+			}
+			if len(tok) >= 4 {
+				addLikeTerm(tok[:3])
+			}
+			if pk := PhoneticKey(tok); len(pk) >= 3 && pk != tok {
+				addLikeTerm(pk)
+				if len(pk) >= 4 {
+					addLikeTerm(pk[:3])
+				}
+			}
+		}
+
+		if len(orClauses) == 0 && len(tokens) > 0 {
+			tok := tokens[0]
+			orClauses = append(orClauses, "(file_name LIKE ? OR COALESCE(caption,'') LIKE ?)")
+			candidateArgs = append(candidateArgs, tok+"%", tok+"%")
+		}
+
+		if len(orClauses) > 0 {
+			likeQuery := fmt.Sprintf(`
+				SELECT DISTINCT file_name, COALESCE(caption,'')
+				FROM media
+				WHERE %s
+				ORDER BY +date_saved DESC
+				LIMIT 250;
+			`, strings.Join(orClauses, " OR "))
+
+			if rows, err := db.QueryContext(ctx, likeQuery, candidateArgs...); err == nil {
+				suggestions = s.rankCandidateSuggestions(rows, norm, limit)
+				_ = rows.Close()
+			}
 		}
 	}
-
-	if len(orClauses) == 0 && len(tokens) > 0 {
-		tok := tokens[0]
-		orClauses = append(orClauses, "file_name LIKE ?")
-		candidateArgs = append(candidateArgs, tok+"%")
-	}
-
-	if len(orClauses) == 0 {
-		return nil, nil
-	}
-
-	likeQuery := fmt.Sprintf(`
-		SELECT DISTINCT file_name
-		FROM media
-		WHERE %s
-		ORDER BY +date_saved DESC
-		LIMIT 60;
-	`, strings.Join(orClauses, " OR "))
-
-	rows, err := db.QueryContext(ctx, likeQuery, candidateArgs...)
-	if err != nil {
-		return nil, nil
-	}
-	defer rows.Close()
-
-	suggestions := s.rankCandidateSuggestions(rows, norm, limit)
 
 	// Fallback to authoritative MongoDB candidate titles if SQLite produced no suggestions
 	if len(suggestions) == 0 && s.dbManager != nil && s.dbManager.MongoMediaRepo() != nil && len(tokens) > 0 {
@@ -661,8 +1025,60 @@ func (s *Service) GetSuggestions(ctx context.Context, query string, limit int) (
 		}
 	}
 
-	s.sugCache.set(norm, suggestions)
+	// Merge IMDb spell-check titles if local suggestions are sparse
+	if len(suggestions) < limit && s.imdbEnabled && s.imdb != nil {
+		existing := make(map[string]bool, len(suggestions))
+		for _, sTitle := range suggestions {
+			existing[strings.ToLower(sTitle)] = true
+		}
+		for _, imdbTitle := range s.imdb.SuggestTitles(ctx, query, limit) {
+			k := strings.ToLower(imdbTitle)
+			if existing[k] {
+				continue
+			}
+			existing[k] = true
+			suggestions = append(suggestions, imdbTitle)
+			if len(suggestions) >= limit {
+				break
+			}
+		}
+	}
+
+	if len(suggestions) > 0 {
+		s.sugCache.Set(norm, suggestions)
+	}
 	return suggestions, nil
+}
+
+func scoreSuggestionTitle(norm, cleanTitle string) float64 {
+	score := ComputeSimilarity(norm, cleanTitle)
+	qTokens := ExtractMeaningfulTokens(norm)
+	tTokens := ExtractMeaningfulTokens(NormalizeText(cleanTitle))
+	if len(qTokens) == 0 || len(tTokens) == 0 {
+		return score
+	}
+	phonMatches := 0
+	for _, qt := range qTokens {
+		qpk := PhoneticKey(qt)
+		for _, tt := range tTokens {
+			tpk := PhoneticKey(tt)
+			if qpk != "" && qpk == tpk {
+				phonMatches++
+				break
+			}
+			if len([]rune(qpk)) >= 4 && len([]rune(tpk)) >= 4 && LevenshteinDistance(qpk, tpk) <= 1 {
+				phonMatches++
+				break
+			}
+		}
+	}
+	if phonMatches > 0 {
+		phonScore := (float64(phonMatches) / float64(len(qTokens))) * 0.80
+		if phonScore > score {
+			score = phonScore
+		}
+	}
+	return score
 }
 
 func (s *Service) rankCandidateSuggestions(rows *sql.Rows, norm string, limit int) []string {
@@ -674,30 +1090,39 @@ func (s *Service) rankCandidateSuggestions(rows *sql.Rows, norm string, limit in
 	seen := make(map[string]struct{})
 	var candidates []scoredSuggestion
 
-	for rows.Next() {
-		var rawFileName string
-		if err := rows.Scan(&rawFileName); err != nil {
-			continue
+	considerRaw := func(raw string) {
+		if strings.TrimSpace(raw) == "" {
+			return
 		}
-
-		rel := ParseRelease(rawFileName, norm)
+		rel := ParseRelease(raw, norm)
 		cleanTitle := rel.CleanTitle
 		if cleanTitle == "" || len(cleanTitle) < 2 {
-			cleanTitle = CleanReleaseName(rawFileName)
+			cleanTitle = CleanReleaseName(raw)
 		}
 		if cleanTitle == "" || len(cleanTitle) < 2 {
-			cleanTitle = strings.TrimSpace(rawFileName)
+			cleanTitle = strings.TrimSpace(raw)
 		}
 
 		key := strings.ToLower(cleanTitle)
 		if _, exists := seen[key]; exists {
-			continue
+			return
 		}
 		seen[key] = struct{}{}
 
-		score := ComputeSimilarity(norm, cleanTitle)
-		if score >= 0.50 {
+		score := scoreSuggestionTitle(norm, cleanTitle)
+		if score >= 0.45 {
 			candidates = append(candidates, scoredSuggestion{title: cleanTitle, score: score})
+		}
+	}
+
+	for rows.Next() {
+		var rawFileName, rawCaption string
+		if err := rows.Scan(&rawFileName, &rawCaption); err != nil {
+			continue
+		}
+		considerRaw(rawFileName)
+		if rawCaption != "" && rawCaption != rawFileName {
+			considerRaw(ExtractQueryTitle(rawCaption))
 		}
 	}
 
@@ -714,69 +1139,6 @@ func (s *Service) rankCandidateSuggestions(rows *sql.Rows, norm string, limit in
 	}
 
 	return suggestions
-}
-
-// --- Thread-Safe In-Memory LRU Cache ---
-
-type cacheItem struct {
-	value     any
-	expiresAt time.Time
-}
-
-type lruCache struct {
-	mu      sync.RWMutex
-	items   map[string]cacheItem
-	maxSize int
-	ttl     time.Duration
-}
-
-func newLRUCache(maxSize int, ttl time.Duration) *lruCache {
-	return &lruCache{
-		items:   make(map[string]cacheItem),
-		maxSize: maxSize,
-		ttl:     ttl,
-	}
-}
-
-func (c *lruCache) get(key string) (any, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	item, exists := c.items[key]
-	if !exists {
-		return nil, false
-	}
-	if time.Now().After(item.expiresAt) {
-		return nil, false
-	}
-	return item.value, true
-}
-
-func (c *lruCache) set(key string, value any) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	now := time.Now()
-	// Purge expired entries when capacity is reached
-	if len(c.items) >= c.maxSize {
-		for k, it := range c.items {
-			if now.After(it.expiresAt) {
-				delete(c.items, k)
-			}
-		}
-	}
-	// Still over capacity? Remove one entry
-	if len(c.items) >= c.maxSize {
-		for k := range c.items {
-			delete(c.items, k)
-			break
-		}
-	}
-
-	c.items[key] = cacheItem{
-		value:     value,
-		expiresAt: now.Add(c.ttl),
-	}
 }
 
 // GetLatest retrieves the most recently indexed media files up to limit.

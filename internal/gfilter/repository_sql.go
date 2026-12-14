@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -16,6 +17,22 @@ type SQLProvider func() *sql.DB
 type SQLRepository struct {
 	dbProvider SQLProvider
 	staticDB   *sql.DB
+	writeMu    *sync.Mutex
+}
+
+// SetWriteLock configures a shared SQLite write mutex.
+func (r *SQLRepository) SetWriteLock(mu *sync.Mutex) {
+	if r != nil {
+		r.writeMu = mu
+	}
+}
+
+func (r *SQLRepository) lockWrite() func() {
+	if r != nil && r.writeMu != nil {
+		r.writeMu.Lock()
+		return r.writeMu.Unlock
+	}
+	return func() {}
 }
 
 // NewSQLRepository creates a new SQLRepository with a dynamic dbProvider.
@@ -64,6 +81,9 @@ func (r *SQLRepository) Save(ctx context.Context, f *GFilter) error {
 		(id, keyword, keyword_norm, reply_text, media_type, file_id, file_ref, buttons_json, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`
+
+	unlock := r.lockWrite()
+	defer unlock()
 
 	_, err := d.ExecContext(ctx, query,
 		f.ID,
@@ -213,6 +233,9 @@ func (r *SQLRepository) DeleteByKeywordNorm(ctx context.Context, norm string) (b
 		return false, errors.New("sqlite database unavailable")
 	}
 
+	unlock := r.lockWrite()
+	defer unlock()
+
 	res, err := d.ExecContext(ctx, "DELETE FROM global_filters WHERE keyword_norm = ?;", norm)
 	if err != nil {
 		return false, fmt.Errorf("failed deleting global filter %q from sqlite: %w", norm, err)
@@ -228,6 +251,9 @@ func (r *SQLRepository) DeleteAll(ctx context.Context) (int64, error) {
 	if d == nil {
 		return 0, errors.New("sqlite database unavailable")
 	}
+
+	unlock := r.lockWrite()
+	defer unlock()
 
 	res, err := d.ExecContext(ctx, "DELETE FROM global_filters;")
 	if err != nil {
@@ -257,6 +283,9 @@ func (r *SQLRepository) SyncAll(ctx context.Context, authoritative []*GFilter) e
 	if d == nil {
 		return errors.New("sqlite database unavailable")
 	}
+
+	unlock := r.lockWrite()
+	defer unlock()
 
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {

@@ -2,6 +2,8 @@ package index
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"regexp"
@@ -101,6 +103,19 @@ func (p *Plugin) MessageHandlers() []plugins.MessageDefinition {
 				if !m.IsForward() && (m.Message == nil || m.Message.FwdFrom == nil) {
 					return false
 				}
+				// Ignore forwarded FSub / bot command text messages (only index forwarded media or regular channel posts)
+				if m.Document() == nil && m.Video() == nil && m.Audio() == nil {
+					trimmed := strings.ToLower(strings.TrimSpace(m.Text()))
+					if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "!") {
+						return false
+					}
+					cmdWord := strings.SplitN(trimmed, "@", 2)[0]
+					switch cmdWord {
+					case "sub1", "sub2", "sub3", "2sub1", "2sub2", "2sub3",
+						"set_sub1", "set_sub2", "set_sub3", "setchat1_2", "setchat2_2", "setchat3_2":
+						return false
+					}
+				}
 				chatIDStr, lastMsgID := extractChannelInfo(m, m)
 				return chatIDStr != "" && lastMsgID > 0
 			},
@@ -187,10 +202,60 @@ func (p *Plugin) HandleForwardedChannelMessage(m *telegram.NewMessage) error {
 	return p.promptIndexConfirmation(m, chatIDStr, lastMsgID)
 }
 
-// HandleIndexCommand initiates the channel indexing confirmation flow.
+// HandleIndexCommand initiates the channel indexing confirmation flow (or /index resume).
 func (p *Plugin) HandleIndexCommand(m *telegram.NewMessage) error {
 	if m == nil {
 		return nil
+	}
+
+	fields := strings.Fields(strings.TrimSpace(m.Text()))
+	if len(fields) >= 2 && strings.EqualFold(fields[1], "resume") {
+		cp := p.loadIndexCheckpoint()
+		if cp == nil || cp.ChatIDStr == "" || cp.EndMsgID <= 0 {
+			_, err := m.Reply("ℹ️ <b>No interrupted indexing checkpoint found.</b>\n\nForward a message or send a message link with <code>/index</code> to start.", &telegram.SendOptions{
+				ParseMode: "html",
+			})
+			return err
+		}
+		resumeStart := cp.LastID + 1
+		if resumeStart <= 0 {
+			resumeStart = 1
+		}
+		if resumeStart > cp.EndMsgID {
+			p.clearIndexCheckpoint()
+			_, err := m.Reply("✅ <b>Previous indexing run already reached the end message ID.</b>", &telegram.SendOptions{
+				ParseMode: "html",
+			})
+			return err
+		}
+		senderID := m.SenderID()
+		totalMsgs := cp.EndMsgID - resumeStart + 1
+		kb := telegram.NewKeyboard().
+			AddRow(
+				telegram.Button.Data("💾 Resume to DB2", fmt.Sprintf("index#link1#%s#%d#%d#%d", cp.ChatIDStr, resumeStart, cp.EndMsgID, senderID)),
+				telegram.Button.Data("🗃️ Resume to DB3", fmt.Sprintf("index#link2#%s#%d#%d#%d", cp.ChatIDStr, resumeStart, cp.EndMsgID, senderID)),
+			).
+			AddRow(
+				telegram.Button.Data("🔄 Resume Distribute (DB2 ↔ DB3)", fmt.Sprintf("index#link5#%s#%d#%d#%d", cp.ChatIDStr, resumeStart, cp.EndMsgID, senderID)),
+			).
+			AddRow(
+				telegram.Button.Data("✖️ Close Options", "close_data"),
+			).Build()
+
+		text := fmt.Sprintf(
+			"♻️ <b>Resume Interrupted Indexing</b> ♻️\n\n"+
+				"• <b>Channel:</b> <code>%s</code>\n"+
+				"• <b>Resume From ID:</b> <code>%d</code>\n"+
+				"• <b>End Message ID:</b> <code>%d</code>\n"+
+				"• <b>Remaining to Scan:</b> <code>%d</code>\n\n"+
+				"Select target database to continue:",
+			cp.ChatIDStr, resumeStart, cp.EndMsgID, totalMsgs,
+		)
+		_, err := m.Reply(text, &telegram.SendOptions{
+			ParseMode:   "html",
+			ReplyMarkup: kb,
+		})
+		return err
 	}
 
 	targetMsg := m
@@ -202,7 +267,7 @@ func (p *Plugin) HandleIndexCommand(m *telegram.NewMessage) error {
 
 	chatIDStr, lastMsgID := extractChannelInfo(m, targetMsg)
 	if chatIDStr == "" || lastMsgID <= 0 {
-		_, err := m.Reply("💡 To initiate indexing, please forward the <b>last message</b> from the desired channel/group, reply to a forwarded message with <code>/index</code>, or provide a <b>valid Telegram message link</b> (e.g. <code>https://t.me/channel_username/123</code>).", &telegram.SendOptions{
+		_, err := m.Reply("💡 To initiate indexing, please forward the <b>last message</b> from the desired channel/group, reply to a forwarded message with <code>/index</code>, pass a <b>valid Telegram message link</b> (e.g. <code>https://t.me/channel_username/123</code>), or run <code>/index resume</code> to continue an interrupted run.", &telegram.SendOptions{
 			ParseMode: "html",
 		})
 		return err
@@ -791,18 +856,18 @@ func (p *Plugin) runIndexRangeOperation(progressMsg *telegram.NewMessage, chatID
 		})
 	}
 
-	queue := make(chan messageBatch, 30)
+	queue := make(chan messageBatch, 10)
 	stopCh := make(chan struct{})
 	var wg sync.WaitGroup
 
-	// Determine base pacing delay (default 850ms, safely beneath Telegram's ~1s rate limit bucket)
-	baseDelay := 850 * time.Millisecond
+	// Determine base pacing delay (default 450ms, adaptive up on FloodWait)
+	baseDelay := 450 * time.Millisecond
 	if envDelay := os.Getenv("INDEX_FETCH_DELAY_MS"); envDelay != "" {
-		if parsed, err := strconv.Atoi(envDelay); err == nil && parsed >= 200 {
+		if parsed, err := strconv.Atoi(envDelay); err == nil && parsed >= 150 {
 			baseDelay = time.Duration(parsed) * time.Millisecond
 		}
 	}
-	minDelay := 800 * time.Millisecond
+	minDelay := 350 * time.Millisecond
 	maxDelay := 3000 * time.Millisecond
 
 	// 1. Fetcher Worker (Dedicated Telegram MTProto Producer)
@@ -838,7 +903,7 @@ func (p *Plugin) runIndexRangeOperation(progressMsg *telegram.NewMessage, chatID
 			var fetched []telegram.NewMessage
 			var success bool
 
-			for attempt := 1; attempt <= 6; attempt++ {
+			for attempt := 1; attempt <= 8; attempt++ {
 				if atomic.LoadInt32(&p.cancelFlag) == 1 {
 					break
 				}
@@ -953,13 +1018,13 @@ func (p *Plugin) runIndexRangeOperation(progressMsg *telegram.NewMessage, chatID
 	go func() {
 		defer wg.Done()
 
+		lastCheckpointSave := time.Now()
 		for batch := range queue {
 			if atomic.LoadInt32(&p.cancelFlag) == 1 {
-				// Finish current batch quickly then terminate
+				// Finish current batch quickly then persist checkpoint
 			}
 
 			var mediaDocs []mongodb.MediaDoc
-			var fileIDs []string
 			var msgIDs []int
 
 			for _, m := range batch.messages {
@@ -969,65 +1034,61 @@ func (p *Plugin) runIndexRangeOperation(progressMsg *telegram.NewMessage, chatID
 					continue
 				}
 				mediaDocs = append(mediaDocs, *doc)
-				fileIDs = append(fileIDs, doc.FileID)
 				msgIDs = append(msgIDs, int(m.ID))
 			}
 
 			stats.addProcessed(len(batch.messages))
 
 			if len(mediaDocs) > 0 {
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				existMap, err := p.appCtx.DB.BulkCheckMediaExistsByDocs(ctx, mediaDocs)
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				var saved, dups int
+				var saveErr error
+
+				switch dbType {
+				case "accept1", "link1":
+					saved, dups, saveErr = p.appCtx.DB.BulkSaveMedia(ctx, mediaDocs, 0)
+				case "accept2", "link2":
+					saved, dups, saveErr = p.appCtx.DB.BulkSaveMedia(ctx, mediaDocs, 1)
+				case "accept5", "link5":
+					saved, dups, saveErr = p.appCtx.DB.BulkSaveMediaAlternating(ctx, mediaDocs, 100)
+				default:
+					saved, dups, saveErr = p.appCtx.DB.BulkSaveMediaAlternating(ctx, mediaDocs, 100)
+				}
 				cancel()
-				if err != nil {
-					if p.appCtx.Logger != nil {
-						p.appCtx.Logger.Warn("⚠️ [Index] Pre-write deduplication check failed; skipping batch to prevent duplicate storage growth",
-							"error", err,
+
+				if saveErr != nil {
+					if p.appCtx != nil && p.appCtx.Logger != nil {
+						p.appCtx.Logger.Warn("⚠️ [Index] Batch persistence error",
+							"error", saveErr,
 							"batch_size", len(mediaDocs),
+							"chunk_end", batch.chunkEnd,
 						)
 					}
 					stats.addErrors(len(mediaDocs))
-					continue
-				}
-
-				var newDocs []mongodb.MediaDoc
-				var newMsgIDs []int
-				for i, doc := range mediaDocs {
-					if existMap[doc.FileID] {
-						stats.addDuplicates(1)
-					} else {
-						newDocs = append(newDocs, doc)
-						newMsgIDs = append(newMsgIDs, msgIDs[i])
+				} else {
+					stats.addSaved(saved)
+					stats.addDuplicates(dups)
+					for _, id := range msgIDs {
+						stats.updateMaxSavedID(id)
 					}
-				}
-
-				if len(newDocs) > 0 {
-					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-					var saved, dups int
-					var saveErr error
-
-					switch dbType {
-					case "accept1", "link1":
-						saved, dups, saveErr = p.appCtx.DB.BulkSaveMedia(ctx, newDocs, 0)
-					case "accept2", "link2":
-						saved, dups, saveErr = p.appCtx.DB.BulkSaveMedia(ctx, newDocs, 1)
-					case "accept5", "link5":
-						saved, dups, saveErr = p.appCtx.DB.BulkSaveMediaAlternating(ctx, newDocs, 100)
-					default:
-						saved, dups, saveErr = p.appCtx.DB.BulkSaveMediaAlternating(ctx, newDocs, 100)
-					}
-					cancel()
-
-					if saveErr != nil {
-						stats.addErrors(len(newDocs))
-					} else {
-						stats.addSaved(saved)
-						stats.addDuplicates(dups)
-						for _, id := range newMsgIDs {
-							stats.updateMaxSavedID(id)
+					if saved > 0 && p.appCtx != nil && p.appCtx.Search != nil {
+						if cc, ok := p.appCtx.Search.(interface{ ClearCache() }); ok {
+							cc.ClearCache()
 						}
 					}
 				}
+			}
+
+			if batch.chunkEnd > 0 && time.Since(lastCheckpointSave) >= 5*time.Second {
+				p.saveIndexCheckpoint(&indexCheckpoint{
+					ChatIDStr:  chatIDStr,
+					StartMsgID: startMsgID,
+					EndMsgID:   endMsgID,
+					LastID:     batch.chunkEnd,
+					DBType:     dbType,
+					UpdatedAt:  time.Now().UTC(),
+				})
+				lastCheckpointSave = time.Now()
 			}
 		}
 	}()
@@ -1069,15 +1130,32 @@ func (p *Plugin) runIndexRangeOperation(progressMsg *telegram.NewMessage, chatID
 	close(stopCh)
 	<-uiDone
 
+	// Ensure search & spell-check caches reflect all newly bulk-indexed media immediately
+	if p.appCtx != nil && p.appCtx.Search != nil {
+		if cc, ok := p.appCtx.Search.(interface{ ClearCache() }); ok {
+			cc.ClearCache()
+		}
+	}
+
 	// Final Report Generation
 	finalSnap := stats.getSnapshot()
 	totalDuration := formatDuration(time.Since(startTime))
 	var finalReport string
 
 	if atomic.LoadInt32(&p.cancelFlag) == 1 {
-		resumeSkip := finalSnap.maxSavedID
+		resumeSkip := finalSnap.lastScannedID
 		if resumeSkip <= 0 {
-			resumeSkip = finalSnap.lastScannedID
+			resumeSkip = finalSnap.maxSavedID
+		}
+		if resumeSkip > 0 {
+			p.saveIndexCheckpoint(&indexCheckpoint{
+				ChatIDStr:  chatIDStr,
+				StartMsgID: startMsgID,
+				EndMsgID:   endMsgID,
+				LastID:     resumeSkip,
+				DBType:     dbType,
+				UpdatedAt:  time.Now().UTC(),
+			})
 		}
 		finalReport = fmt.Sprintf(
 			"🛑 <b>ɪɴᴅᴇxɪɴɢ ᴏᴘᴇʀᴀᴛɪᴏɴ ᴄᴀɴᴄᴇʟʟᴇᴅ</b> 🛑\n\n"+
@@ -1093,7 +1171,7 @@ func (p *Plugin) runIndexRangeOperation(progressMsg *telegram.NewMessage, chatID
 				"• <b>ᴇʀʀᴏʀꜱ ᴇɴᴄᴏᴜɴᴛᴇʀᴇᴅ:</b> <code>%d</code>\n"+
 				"• <b>ᴍᴀx ꜱᴀᴠᴇᴅ ᴍꜱɢ ɪᴅ:</b> <code>%d</code>\n"+
 				"• <b>ᴛɪᴍᴇ ᴇʟᴀᴘꜱᴇᴅ:</b> <code>%s</code>\n\n"+
-				"💡 <i>You can resume indexing later from where you left off:</i>\n"+
+				"💡 <i>You can resume indexing later via</i> <code>/index resume</code> <i>or</i>:\n"+
 				"<code>/setskip %d</code>",
 			channelDisplay, targetDBDisplay, startMsgID, endMsgID,
 			finalSnap.fetched, finalSnap.processed, finalSnap.saved, finalSnap.duplicates,
@@ -1101,6 +1179,7 @@ func (p *Plugin) runIndexRangeOperation(progressMsg *telegram.NewMessage, chatID
 			resumeSkip,
 		)
 	} else {
+		p.clearIndexCheckpoint()
 		finalReport = fmt.Sprintf(
 			"✅ <b>ɪɴᴅᴇxɪɴɢ ᴄᴏᴍᴘʟᴇᴛᴇᴅ ꜱᴜᴄᴄᴇꜱꜱꜰᴜʟʟʏ</b> ✅\n\n"+
 				"★ <b>ᴄʜᴀɴɴᴇʟ:</b> <code>%s</code>\n"+
@@ -1377,4 +1456,62 @@ func formatDuration(d time.Duration) string {
 		parts = append(parts, fmt.Sprintf("%ds", secs))
 	}
 	return strings.Join(parts, " ")
+}
+
+const indexCheckpointKey = "index_checkpoint"
+
+type indexCheckpoint struct {
+	ChatIDStr  string    `json:"chat_id"`
+	StartMsgID int       `json:"start_msg_id"`
+	EndMsgID   int       `json:"end_msg_id"`
+	LastID     int       `json:"last_id"`
+	DBType     string    `json:"db_type"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+func (p *Plugin) saveIndexCheckpoint(cp *indexCheckpoint) {
+	if cp == nil || p == nil || p.appCtx == nil || p.appCtx.DB == nil || p.appCtx.DB.SQLManager() == nil {
+		return
+	}
+	data, err := json.Marshal(cp)
+	if err != nil {
+		return
+	}
+	_ = p.appCtx.DB.SQLManager().ExecWrite(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`
+			INSERT INTO sync_metadata (key, value, updated_at)
+			VALUES (?, ?, CURRENT_TIMESTAMP)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP;
+		`, indexCheckpointKey, string(data))
+		return err
+	})
+}
+
+func (p *Plugin) loadIndexCheckpoint() *indexCheckpoint {
+	if p == nil || p.appCtx == nil || p.appCtx.DB == nil || p.appCtx.DB.SQLManager() == nil {
+		return nil
+	}
+	db := p.appCtx.DB.SQLManager().DB()
+	if db == nil {
+		return nil
+	}
+	var raw string
+	if err := db.QueryRow("SELECT value FROM sync_metadata WHERE key = ?", indexCheckpointKey).Scan(&raw); err != nil {
+		return nil
+	}
+	var cp indexCheckpoint
+	if err := json.Unmarshal([]byte(raw), &cp); err != nil {
+		return nil
+	}
+	return &cp
+}
+
+func (p *Plugin) clearIndexCheckpoint() {
+	if p == nil || p.appCtx == nil || p.appCtx.DB == nil || p.appCtx.DB.SQLManager() == nil {
+		return
+	}
+	_ = p.appCtx.DB.SQLManager().ExecWrite(func(tx *sql.Tx) error {
+		_, err := tx.Exec("DELETE FROM sync_metadata WHERE key = ?", indexCheckpointKey)
+		return err
+	})
 }

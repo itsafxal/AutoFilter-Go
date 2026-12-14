@@ -99,13 +99,12 @@ func (p *Plugin) HandleChannelMedia(m *telegram.NewMessage) error {
 	}
 	if err != nil {
 		if p.appCtx.Logger != nil {
-			p.appCtx.Logger.Warn("⚠️ [Live Index] Pre-write deduplication check error; skipping insertion to prevent duplicate storage growth",
+			p.appCtx.Logger.Warn("⚠️ [Live Index] Pre-write deduplication check warning; proceeding with safe upsert",
 				"file_name", doc.FileName,
 				"error", err,
 				"chat_id", chatID,
 			)
 		}
-		return err
 	}
 
 	// 2. Alternating save between DB2 and DB3 in MongoDB + update SQLite runtime
@@ -120,6 +119,13 @@ func (p *Plugin) HandleChannelMedia(m *telegram.NewMessage) error {
 			)
 		}
 		return err
+	}
+
+	// Immediately invalidate cached negative/stale search results when a new file is indexed
+	if shard != "Existing (Deduplicated)" && p.appCtx.Search != nil {
+		if cc, ok := p.appCtx.Search.(interface{ ClearCache() }); ok {
+			cc.ClearCache()
+		}
 	}
 
 	if p.appCtx.Logger != nil {
@@ -216,7 +222,7 @@ func ExtractMediaFromMessage(m *telegram.NewMessage) *mongodb.MediaDoc {
 		return nil
 	}
 
-	fileID := telegram.PackBotFileID(doc)
+	fileID := PackCompactBotFileID(doc)
 	if fileID == "" {
 		return nil
 	}
@@ -259,6 +265,22 @@ func ExtractMediaFromMessage(m *telegram.NewMessage) *mongodb.MediaDoc {
 		Caption:  caption,
 		Date:     time.Now().UTC(),
 	}
+}
+
+// PackCompactBotFileID packs a DocumentObj into a Bot API file_id without volatile FileReference bytes
+// so deep-links (file_<id>) remain deterministic and well under Telegram's 64-character start payload limit.
+func PackCompactBotFileID(doc *telegram.DocumentObj) string {
+	if doc == nil {
+		return ""
+	}
+	if len(doc.FileReference) > 0 {
+		stripped := *doc
+		stripped.FileReference = nil
+		if fid := telegram.PackBotFileID(&stripped); fid != "" {
+			return fid
+		}
+	}
+	return telegram.PackBotFileID(doc)
 }
 
 func extractFileName(doc *telegram.DocumentObj) string {

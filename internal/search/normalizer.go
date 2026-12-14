@@ -288,6 +288,9 @@ func NormalizeText(text string) string {
 		return ""
 	}
 
+	// Normalize ZWJ-encoded Malayalam chillu sequences to precomposed characters
+	text = chilluNormalizer.Replace(text)
+
 	// Deterministic transliteration replacements (longer substrings processed first)
 	for _, entry := range sortedTransliterations {
 		if strings.Contains(text, entry.src) {
@@ -299,16 +302,23 @@ func NormalizeText(text string) string {
 	text = reURL.ReplaceAllString(text, " ")
 	text = reChannelTagHandle.ReplaceAllString(text, " ")
 
+	// Treat ampersand as "and" so "Fast & Furious" and "Fast and Furious" normalize identically
+	text = strings.ReplaceAll(text, "&", " and ")
+
 	// Lowercase
 	text = strings.ToLower(text)
 
 	// Expand standard contractions and normalize apostrophes
 	text = ExpandContractions(text)
 
-	// Replace non-title runes (punctuation, symbols, dots, hyphens, underscores, emojis, bullets) with spaces
+	// Replace non-title runes (punctuation, symbols, dots, hyphens, underscores, emojis, bullets) with spaces,
+	// while silently dropping zero-width joiners/non-joiners so Indic conjuncts aren't split into spaces.
 	var b strings.Builder
 	b.Grow(len(text))
 	for _, r := range text {
+		if r == '\u200c' || r == '\u200d' || r == '\ufeff' {
+			continue
+		}
 		if isTitleRune(r) {
 			b.WriteRune(r)
 		} else {
@@ -446,10 +456,20 @@ func ComputeSimilarity(query, title string) float64 {
 	return tokenRatio * 0.85
 }
 
+var chilluNormalizer = strings.NewReplacer(
+	"\u0d23\u0d4d\u200d", "\u0d7a", // ണ്‍ -> ൺ
+	"\u0d28\u0d4d\u200d", "\u0d7b", // ന് -> ൻ
+	"\u0d30\u0d4d\u200d", "\u0d7c", // ര്‍ -> ർ
+	"\u0d32\u0d4d\u200d", "\u0d7d", // ല് -> ൽ
+	"\u0d33\u0d4d\u200d", "\u0d7e", // ള് -> ൾ
+	"\u0d15\u0d4d\u200d", "\u0d7f", // ക് -> ൿ
+)
+
 // IsValidSearchText verifies whether a message is an eligible search text.
 func IsValidSearchText(text string) bool {
 	norm := NormalizeText(text)
-	if len(norm) < 2 || len(norm) > 150 {
+	runeCount := len([]rune(norm))
+	if runeCount < 2 || runeCount > 150 {
 		return false
 	}
 
@@ -505,4 +525,39 @@ func ExtractQueryTitle(raw string) string {
 	}
 
 	return raw
+}
+
+// PhoneticKey normalizes common Indian & English transliteration spelling variants
+// (e.g., "dhrishyam" <-> "drishyam", "baahubali" <-> "bahubali", "aavesham" <-> "avesham").
+func PhoneticKey(token string) string {
+	s := strings.ToLower(strings.TrimSpace(token))
+	if s == "" {
+		return ""
+	}
+	replacer := strings.NewReplacer(
+		"dh", "d",
+		"bh", "b",
+		"kh", "k",
+		"gh", "g",
+		"ph", "f",
+		"th", "t",
+		"sh", "s",
+		"ch", "c",
+		"aa", "a",
+		"ee", "i",
+		"oo", "u",
+	)
+	s = replacer.Replace(s)
+
+	var b strings.Builder
+	b.Grow(len(s))
+	var prev rune
+	for i, r := range s {
+		if i > 0 && r == prev {
+			continue
+		}
+		b.WriteRune(r)
+		prev = r
+	}
+	return b.String()
 }

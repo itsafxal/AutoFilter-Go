@@ -7,6 +7,7 @@ import (
 
 	"github.com/amarnathcjd/gogram/telegram"
 	"github.com/itsafxal/AutoFilter-Go/internal/commands"
+	"github.com/itsafxal/AutoFilter-Go/internal/delivery"
 	"github.com/itsafxal/AutoFilter-Go/internal/plugins"
 	"github.com/itsafxal/AutoFilter-Go/internal/search"
 )
@@ -60,7 +61,18 @@ func (p *Plugin) HandleLatest(m *telegram.NewMessage) error {
 		return err
 	}
 
-	files, err := p.appCtx.Search.GetLatest(context.Background(), 10)
+	args := strings.Fields(m.Text())
+	langFilter := ""
+	if len(args) > 1 {
+		langFilter = strings.ToLower(strings.TrimSpace(args[1]))
+	}
+
+	fetchLimit := 10
+	if langFilter != "" {
+		fetchLimit = 250
+	}
+
+	rawFiles, err := p.appCtx.Search.GetLatest(context.Background(), fetchLimit)
 	if err != nil {
 		_, replyErr := m.Reply("❌ <b>Error:</b> Failed to retrieve latest media files.", &telegram.SendOptions{
 			ParseMode: "html",
@@ -68,16 +80,44 @@ func (p *Plugin) HandleLatest(m *telegram.NewMessage) error {
 		return replyErr
 	}
 
+	files := rawFiles
+	if langFilter != "" {
+		filtered := make([]search.MediaFile, 0, 10)
+		for _, f := range rawFiles {
+			haystack := strings.ToLower(f.FileName + " " + f.Caption)
+			if strings.Contains(haystack, langFilter) {
+				filtered = append(filtered, f)
+				if len(filtered) >= 10 {
+					break
+				}
+			}
+		}
+		files = filtered
+	}
+
+	langDisplay := langFilter
+	if r := []rune(langFilter); len(r) > 0 {
+		langDisplay = strings.ToUpper(string(r[0])) + string(r[1:])
+	}
+
 	if len(files) == 0 {
-		_, err := m.Reply("🎬 <b><u>Recently Added Media Files</u></b>\n\nNo media files available in the database yet.", &telegram.SendOptions{
+		msg := "🎬 <b><u>Recently Added Media Files</u></b>\n\nNo media files available in the database yet."
+		if langFilter != "" {
+			msg = fmt.Sprintf("🎬 <b><u>Latest (%s)</u></b>\n\nNo recent media files found for <code>%s</code>.", commands.EscapeHTML(langDisplay), commands.EscapeHTML(langFilter))
+		}
+		_, err := m.Reply(msg, &telegram.SendOptions{
 			ParseMode: "html",
 		})
 		return err
 	}
 
 	var sb strings.Builder
-	sb.WriteString("🎬 <b><u>Recently Added Media Files</u></b>\n\n")
-	sb.WriteString("Here are the latest uploads available in the library:\n\n")
+	if langFilter != "" {
+		sb.WriteString(fmt.Sprintf("🎬 <b><u>Latest %s Releases</u></b>\n\n", commands.EscapeHTML(langDisplay)))
+	} else {
+		sb.WriteString("🎬 <b><u>Recently Added Media Files</u></b>\n\n")
+		sb.WriteString("Here are the latest uploads available in the library:\n\n")
+	}
 
 	kb := telegram.NewKeyboard()
 
@@ -92,7 +132,8 @@ func (p *Plugin) HandleLatest(m *telegram.NewMessage) error {
 		if len(buttonLabel) > 55 {
 			buttonLabel = buttonLabel[:52] + "..."
 		}
-		kb.AddRow(telegram.Button.Data(buttonLabel, fmt.Sprintf("file#%s", f.FileID)))
+		cbToken := delivery.RegisterShortFileToken(f.FileID)
+		kb.AddRow(telegram.Button.Data(buttonLabel, fmt.Sprintf("file#%s", cbToken)))
 	}
 
 	sb.WriteString("\n💡 <i>Tap any button below to download the file!</i>")
@@ -143,7 +184,8 @@ func (p *Plugin) HandleRequest(m *telegram.NewMessage) error {
 				if len(buttonLabel) > 55 {
 					buttonLabel = buttonLabel[:52] + "..."
 				}
-				kb.AddRow(telegram.Button.Data(buttonLabel, fmt.Sprintf("file#%s", f.FileID)))
+				cbToken := delivery.RegisterShortFileToken(f.FileID)
+				kb.AddRow(telegram.Button.Data(buttonLabel, fmt.Sprintf("file#%s", cbToken)))
 			}
 			sb.WriteString("Tap a button below to get your file:")
 

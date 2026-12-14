@@ -20,6 +20,7 @@ import (
 	"github.com/itsafxal/AutoFilter-Go/internal/oldbot"
 	"github.com/itsafxal/AutoFilter-Go/internal/plugins"
 	"github.com/itsafxal/AutoFilter-Go/internal/search"
+	"github.com/itsafxal/AutoFilter-Go/internal/settings"
 	"github.com/itsafxal/AutoFilter-Go/internal/stream"
 	"github.com/itsafxal/AutoFilter-Go/internal/telegram"
 )
@@ -42,6 +43,7 @@ type App struct {
 	GFilterService    *gfilter.Service
 	BroadcastService  broadcast.Service
 	BatchService      *batch.Service
+	SettingsService   *settings.Service
 	StartTime         time.Time
 }
 
@@ -86,6 +88,15 @@ func New(cfg *config.Config, logger *slog.Logger) (*App, error) {
 	gfilterService := gfilter.NewService(dbManager.MongoPrimaryDB, sqlProv, logger)
 	broadcastService := broadcast.New(nil, dbManager, logger, cfg.BroadcastConcurrency)
 	batchService := batch.NewService(dbManager.MongoPrimaryDB, sqlProv, logger)
+	settingsService := settings.NewService(sqlProv, dbManager.GroupRepo, logger)
+
+	if dbManager.SQLManager() != nil {
+		writeMu := dbManager.SQLManager().WriteMutex()
+		autoDeleteService.SetWriteLock(writeMu)
+		gfilterService.SetWriteLock(writeMu)
+		batchService.SetWriteLock(writeMu)
+		settingsService.SetWriteLock(writeMu)
+	}
 
 	appCtx := &plugins.AppContext{
 		Config:     cfg,
@@ -101,6 +112,7 @@ func New(cfg *config.Config, logger *slog.Logger) (*App, error) {
 		GFilter:    gfilterService,
 		Broadcast:  broadcastService,
 		Batch:      batchService,
+		Settings:   settingsService,
 	}
 
 	reg := plugins.NewRegistry(appCtx)
@@ -131,6 +143,7 @@ func New(cfg *config.Config, logger *slog.Logger) (*App, error) {
 		GFilterService:    gfilterService,
 		BroadcastService:  broadcastService,
 		BatchService:      batchService,
+		SettingsService:   settingsService,
 		StartTime:         startTime,
 	}, nil
 }
@@ -174,6 +187,12 @@ func (a *App) InitDatabase(ctx context.Context) error {
 	if a.BatchService != nil {
 		if err := a.BatchService.Init(ctx); err != nil {
 			a.Logger.Warn("failed initializing named batch service from database", "error", err)
+		}
+	}
+	if a.SettingsService != nil {
+		a.SettingsService.LoadRuntimeSettings(ctx)
+		if svc, ok := a.SearchService.(*search.Service); ok && svc != nil {
+			svc.SetIMDbEnabled(a.SettingsService.IsIMDbGlobalEnabled())
 		}
 	}
 	a.Logger.Info("database layer initialized and ready")

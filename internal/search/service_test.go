@@ -2,8 +2,11 @@ package search
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -715,6 +718,119 @@ func TestSearchService_ImGame_LanguageAndGroupingSuite(t *testing.T) {
 			} else if actualName != expectedName {
 				t.Errorf("File ID %s has modified filename: got %q, want %q", id, actualName, expectedName)
 			}
+		}
+	})
+}
+
+func TestSearchService_ThreeTierAndRecallSuite(t *testing.T) {
+	dbManager, service := setupTestDB(t)
+	defer dbManager.Close()
+
+	db := dbManager.SQLManager().DB()
+	ctx := context.Background()
+
+	// Seed rows testing:
+	// 1. Short title ("Up" and "96")
+	// 2. Phonetic spelling variant ("Drishyam" queried as "Dhrishyam")
+	// 3. Tier-2 subtitle expansion ("Kantara" -> "Kantara A Legend")
+	// 4. Newer distractor rows ("Napoleon") drowning older "Leo" without boundary-first FTS
+	extra := []struct {
+		id, name, caption string
+		ts                time.Time
+	}{
+		{"f_up", "Up.2009.1080p.BluRay.mkv", "Up 2009 Animation", time.Now().Add(-10 * time.Hour)},
+		{"f_96", "96.2018.Tamil.720p.WEB-DL.mkv", "96 Tamil Vijay Sethupathi", time.Now().Add(-10 * time.Hour)},
+		{"f_drishyam", "Drishyam.2013.Malayalam.1080p.mkv", "Drishyam Mohanlal", time.Now().Add(-10 * time.Hour)},
+		{"f_kantara", "Kantara.A.Legend.Chapter.1.2025.Kannada.1080p.mkv", "Kantara A Legend", time.Now().Add(-10 * time.Hour)},
+	}
+	for _, r := range extra {
+		if _, err := db.Exec(`
+			INSERT INTO media (file_id, file_ref, file_name, file_size, size, file_type, mime_type, caption, date_saved)
+			VALUES (?, 'ref', ?, 1500000000, '1.5 GB', 'video', 'video/mp4', ?, ?);
+		`, r.id, r.name, r.caption, r.ts); err != nil {
+			t.Fatalf("insert extra row %s failed: %v", r.id, err)
+		}
+	}
+
+	// Insert 350 newer "Napoleon" files (all matching trigram "leo"!) so naive LIMIT 300 DESC would miss older "Leo".
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("begin tx failed: %v", err)
+	}
+	stmt, err := tx.Prepare(`
+		INSERT INTO media (file_id, file_ref, file_name, file_size, size, file_type, mime_type, caption, date_saved)
+		VALUES (?, 'ref', ?, 1000000000, '1.0 GB', 'video', 'video/mp4', 'Napoleon Bonaparte', ?);
+	`)
+	if err != nil {
+		t.Fatalf("prepare tx failed: %v", err)
+	}
+	for i := 0; i < 350; i++ {
+		if _, err := stmt.Exec(fmt.Sprintf("nap_%d", i), fmt.Sprintf("Napoleon.2023.Part.%d.1080p.mkv", i), time.Now().Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatalf("exec nap_%d failed: %v", i, err)
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit tx failed: %v", err)
+	}
+
+	service.ClearCache()
+
+	t.Run("BoundaryFirst_Leo_NotDrownedBy350Napoleon", func(t *testing.T) {
+		res, err := service.Search(ctx, "Leo", 10, 0, SearchFilter{})
+		if err != nil {
+			t.Fatalf("Search('Leo') error: %v", err)
+		}
+		if len(res.Files) != 1 || res.Files[0].FileID != "file_4" {
+			t.Errorf("expected file_4 ('Leo') despite 350 newer Napoleon rows, got %v", res.Files)
+		}
+	})
+
+	t.Run("ShortTitles_Up_And_96", func(t *testing.T) {
+		resUp, err := service.Search(ctx, "Up", 10, 0, SearchFilter{})
+		if err != nil || len(resUp.Files) == 0 || resUp.Files[0].FileID != "f_up" {
+			t.Errorf("expected f_up for 'Up', got err=%v files=%v", err, resUp.Files)
+		}
+		res96, err := service.Search(ctx, "96", 10, 0, SearchFilter{})
+		if err != nil || len(res96.Files) == 0 || res96.Files[0].FileID != "f_96" {
+			t.Errorf("expected f_96 for '96', got err=%v files=%v", err, res96.Files)
+		}
+	})
+
+	t.Run("Phonetic_Dhrishyam_Matches_Drishyam", func(t *testing.T) {
+		res, err := service.Search(ctx, "Dhrishyam", 10, 0, SearchFilter{})
+		if err != nil || len(res.Files) == 0 || res.Files[0].FileID != "f_drishyam" {
+			t.Errorf("expected f_drishyam for 'Dhrishyam', got err=%v files=%v", err, res.Files)
+		}
+	})
+
+	t.Run("Tier2_SoftSubtitleMatch_Kantara", func(t *testing.T) {
+		res, err := service.Search(ctx, "Kantara", 10, 0, SearchFilter{})
+		if err != nil || len(res.Files) == 0 || res.Files[0].FileID != "f_kantara" {
+			t.Errorf("expected f_kantara via Tier-2 soft match, got err=%v files=%v", err, res.Files)
+		}
+	})
+
+	t.Run("Tier3_IMDb_AutoCorrection", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"d":[{"l":"Inception","q":"feature","y":2010}]}`))
+		}))
+		defer srv.Close()
+
+		service.imdb.baseURL = srv.URL
+		service.SetIMDbEnabled(true)
+		service.ClearCache()
+
+		res, err := service.Search(ctx, "Inceptyon", 10, 0, SearchFilter{})
+		if err != nil {
+			t.Fatalf("Tier-3 IMDb Search error: %v", err)
+		}
+		if len(res.Files) != 1 || res.Files[0].FileID != "file_15" {
+			t.Errorf("expected file_15 ('Inception') via IMDb correction, got %v", res.Files)
+		}
+		if res.CorrectedFrom != "Inceptyon" || res.MatchTier != "imdb" {
+			t.Errorf("expected CorrectedFrom='Inceptyon' and MatchTier='imdb', got %q / %q", res.CorrectedFrom, res.MatchTier)
 		}
 	})
 }

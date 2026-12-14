@@ -1,6 +1,7 @@
 package index
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -286,4 +287,26 @@ func findSubstr(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func TestIndexCheckpoint_JSONRoundTrip(t *testing.T) {
+	cp := indexCheckpoint{
+		ChatIDStr:  "-1001234567890",
+		StartMsgID: 1,
+		EndMsgID:   50000,
+		LastID:     12400,
+		DBType:     "link5",
+		UpdatedAt:  time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC),
+	}
+	raw, err := json.Marshal(cp)
+	if err != nil {
+		t.Fatalf("failed to marshal checkpoint: %v", err)
+	}
+	var decoded indexCheckpoint
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("failed to unmarshal checkpoint: %v", err)
+	}
+	if decoded.ChatIDStr != cp.ChatIDStr || decoded.LastID != cp.LastID || decoded.EndMsgID != cp.EndMsgID {
+		t.Errorf("unexpected decoded checkpoint: %+v", decoded)
+	}
 }

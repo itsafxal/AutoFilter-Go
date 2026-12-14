@@ -15,6 +15,7 @@ import (
 	"github.com/itsafxal/AutoFilter-Go/internal/delivery"
 	"github.com/itsafxal/AutoFilter-Go/internal/gfilter"
 	"github.com/itsafxal/AutoFilter-Go/internal/search"
+	"github.com/itsafxal/AutoFilter-Go/internal/settings"
 	"github.com/itsafxal/AutoFilter-Go/internal/stream"
 )
 
@@ -70,6 +71,7 @@ type AppContext struct {
 	GFilter    GFilterService
 	Broadcast  broadcast.Service
 	Batch      BatchService
+	Settings   *settings.Service
 }
 
 // HandlerFunc is the Gogram message/command handler function signature.

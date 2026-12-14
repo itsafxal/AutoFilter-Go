@@ -197,8 +197,10 @@ func (r *MediaRepository) UpdateFileRef(ctx context.Context, fileID string, file
 	if r.dbManager == nil || r.dbManager.DB() == nil || fileID == "" || fileRef == "" {
 		return nil
 	}
-	_, err := r.dbManager.DB().ExecContext(ctx, "UPDATE media SET file_ref = ? WHERE file_id = ?", fileRef, fileID)
-	return err
+	return r.dbManager.ExecWrite(func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "UPDATE media SET file_ref = ? WHERE file_id = ?", fileRef, fileID)
+		return err
+	})
 }
 
 // SaveMedia inserts or updates a media record in the runtime SQLite database.
@@ -211,63 +213,55 @@ func (r *MediaRepository) SaveMedia(ctx context.Context, rec MediaRecord) error 
 	}
 	query := `INSERT OR REPLACE INTO media (file_id, file_ref, file_name, file_size, size, file_type, mime_type, caption, date_saved)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);`
-	_, err := r.dbManager.DB().ExecContext(ctx, query,
-		rec.FileID, rec.FileRef, rec.FileName, rec.FileSize, rec.Size, rec.FileType, rec.MimeType, rec.Caption, rec.DateSaved)
-	return err
+	return r.dbManager.ExecWrite(func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, query,
+			rec.FileID, rec.FileRef, rec.FileName, rec.FileSize, rec.Size, rec.FileType, rec.MimeType, rec.Caption, rec.DateSaved)
+		return err
+	})
 }
 
 // BulkSaveMedia efficiently inserts or replaces a batch of media records in SQLite
-// using a single atomic transaction.
+// using a single serialized atomic transaction.
 func (r *MediaRepository) BulkSaveMedia(ctx context.Context, records []MediaRecord) error {
 	if r.dbManager == nil || r.dbManager.DB() == nil || len(records) == 0 {
 		return nil
 	}
 
-	tx, err := r.dbManager.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction for BulkSaveMedia: %w", err)
-	}
-	defer func() {
-		_ = tx.Rollback()
-	}()
-
-	stmt, err := tx.PrepareContext(ctx, `
-		INSERT OR REPLACE INTO media (file_id, file_ref, file_name, file_size, size, file_type, mime_type, caption, date_saved)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
-	`)
-	if err != nil {
-		return fmt.Errorf("failed to prepare statement for BulkSaveMedia: %w", err)
-	}
-	defer stmt.Close()
-
-	now := time.Now().UTC()
-	for _, rec := range records {
-		if rec.FileID == "" {
-			continue
+	return r.dbManager.ExecWrite(func(tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(ctx, `
+			INSERT OR REPLACE INTO media (file_id, file_ref, file_name, file_size, size, file_type, mime_type, caption, date_saved)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+		`)
+		if err != nil {
+			return fmt.Errorf("failed to prepare statement for BulkSaveMedia: %w", err)
 		}
-		if rec.DateSaved.IsZero() {
-			rec.DateSaved = now
-		}
-		if _, err := stmt.ExecContext(ctx,
-			rec.FileID,
-			rec.FileRef,
-			rec.FileName,
-			rec.FileSize,
-			rec.Size,
-			rec.FileType,
-			rec.MimeType,
-			rec.Caption,
-			rec.DateSaved,
-		); err != nil {
-			return fmt.Errorf("failed executing BulkSaveMedia insert for %s: %w", rec.FileID, err)
-		}
-	}
+		defer stmt.Close()
 
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("failed to commit BulkSaveMedia transaction: %w", err)
-	}
+		now := time.Now().UTC()
+		for _, rec := range records {
+			if rec.FileID == "" {
+				continue
+			}
+			if rec.DateSaved.IsZero() {
+				rec.DateSaved = now
+			}
+			if _, err := stmt.ExecContext(ctx,
+				rec.FileID,
+				rec.FileRef,
+				rec.FileName,
+				rec.FileSize,
+				rec.Size,
+				rec.FileType,
+				rec.MimeType,
+				rec.Caption,
+				rec.DateSaved,
+			); err != nil {
+				return fmt.Errorf("failed executing BulkSaveMedia insert for %s: %w", rec.FileID, err)
+			}
+		}
 
-	return nil
+		return nil
+	})
 }
 
 // BulkCheckFiles checks which fileIDs exist in SQLite.
@@ -440,4 +434,117 @@ func (r *MediaRepository) BulkCheckMediaItems(ctx context.Context, items []FileC
 	}
 
 	return result, nil
+}
+
+// DeleteMedia deletes a single file by file_id from SQLite.
+func (r *MediaRepository) DeleteMedia(ctx context.Context, fileID string) (int64, error) {
+	if r == nil || r.dbManager == nil || r.dbManager.DB() == nil || strings.TrimSpace(fileID) == "" {
+		return 0, nil
+	}
+	var affected int64
+	err := r.dbManager.ExecWrite(func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, "DELETE FROM media WHERE file_id = ?;", fileID)
+		if err != nil {
+			return err
+		}
+		affected, _ = res.RowsAffected()
+		return nil
+	})
+	return affected, err
+}
+
+// DeleteByKeyword deletes SQLite media records matching keyword in file_name or caption.
+func (r *MediaRepository) DeleteByKeyword(ctx context.Context, keyword string) (int64, error) {
+	kw := strings.TrimSpace(keyword)
+	if r == nil || r.dbManager == nil || r.dbManager.DB() == nil || kw == "" {
+		return 0, nil
+	}
+	pat := "%" + kw + "%"
+	var affected int64
+	err := r.dbManager.ExecWrite(func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, "DELETE FROM media WHERE file_name LIKE ? OR caption LIKE ?;", pat, pat)
+		if err != nil {
+			return err
+		}
+		affected, _ = res.RowsAffected()
+		return nil
+	})
+	return affected, err
+}
+
+// DeleteAllMedia truncates all rows in the local SQLite media table.
+func (r *MediaRepository) DeleteAllMedia(ctx context.Context) (int64, error) {
+	if r == nil || r.dbManager == nil || r.dbManager.DB() == nil {
+		return 0, nil
+	}
+	var affected int64
+	err := r.dbManager.ExecWrite(func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, "DELETE FROM media;")
+		if err != nil {
+			return err
+		}
+		affected, _ = res.RowsAffected()
+		return nil
+	})
+	return affected, err
+}
+
+// DeleteDuplicates removes duplicate (file_name, file_size) rows in SQLite while keeping the newest record,
+// and returns the list of removed file_ids so MongoDB shards can be cleaned as well.
+func (r *MediaRepository) DeleteDuplicates(ctx context.Context) ([]string, error) {
+	if r == nil || r.dbManager == nil || r.dbManager.DB() == nil {
+		return nil, nil
+	}
+	rows, err := r.dbManager.DB().QueryContext(ctx, `
+		SELECT file_id
+		FROM media
+		WHERE file_name != '' AND file_size > 0
+		  AND rowid NOT IN (
+			SELECT MAX(rowid)
+			FROM media
+			WHERE file_name != '' AND file_size > 0
+			GROUP BY LOWER(file_name), file_size
+		  );
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var dupIDs []string
+	for rows.Next() {
+		var fid string
+		if scanErr := rows.Scan(&fid); scanErr == nil && fid != "" {
+			dupIDs = append(dupIDs, fid)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(dupIDs) == 0 {
+		return nil, nil
+	}
+
+	const batchSize = 200
+	err = r.dbManager.ExecWrite(func(tx *sql.Tx) error {
+		for i := 0; i < len(dupIDs); i += batchSize {
+			end := i + batchSize
+			if end > len(dupIDs) {
+				end = len(dupIDs)
+			}
+			chunk := dupIDs[i:end]
+			placeholders := make([]string, len(chunk))
+			args := make([]any, len(chunk))
+			for j, id := range chunk {
+				placeholders[j] = "?"
+				args[j] = id
+			}
+			q := fmt.Sprintf("DELETE FROM media WHERE file_id IN (%s);", strings.Join(placeholders, ","))
+			if _, execErr := tx.ExecContext(ctx, q, args...); execErr != nil {
+				return execErr
+			}
+		}
+		return nil
+	})
+	return dupIDs, err
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 )
 
@@ -29,6 +30,13 @@ func NewService(mongoProv MongoProvider, sqlProv SQLProvider, logger *slog.Logge
 	}
 }
 
+// SetWriteLock configures a shared SQLite write mutex on the underlying SQL repository.
+func (s *Service) SetWriteLock(mu *sync.Mutex) {
+	if s != nil && s.sqlRepo != nil {
+		s.sqlRepo.SetWriteLock(mu)
+	}
+}
+
 // NewServiceWithRepos constructs a Service using explicit repository instances (useful for testing).
 func NewServiceWithRepos(mongoRepo *MongoRepository, sqlRepo *SQLRepository, logger *slog.Logger) *Service {
 	if logger == nil {
@@ -39,6 +47,13 @@ func NewServiceWithRepos(mongoRepo *MongoRepository, sqlRepo *SQLRepository, log
 		sqlRepo:   sqlRepo,
 		sessions:  NewSessionManager(),
 		logger:    logger,
+	}
+}
+
+// SetWriteLock configures a shared SQLite write mutex on the underlying SQL repository.
+func (s *Service) SetWriteLock(mu *sync.Mutex) {
+	if s != nil && s.sqlRepo != nil {
+		s.sqlRepo.SetWriteLock(mu)
 	}
 }
 

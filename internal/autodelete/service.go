@@ -80,6 +80,22 @@ type Service struct {
 	stopCh    chan struct{}
 	stopped   bool
 	mu        sync.RWMutex
+	writeMu   *sync.Mutex
+}
+
+// SetWriteLock configures a shared SQLite write mutex so autodelete writes serialize cleanly with other repositories.
+func (s *Service) SetWriteLock(mu *sync.Mutex) {
+	if s != nil {
+		s.writeMu = mu
+	}
+}
+
+func (s *Service) lockSQLWrite() func() {
+	if s != nil && s.writeMu != nil {
+		s.writeMu.Lock()
+		return s.writeMu.Unlock
+	}
+	return func() {}
 }
 
 // NewService constructs a new AutoDeleteService.
@@ -188,7 +204,9 @@ func (s *Service) ScheduleDelete(chatID int64, messageID int32, msgType string, 
 		INSERT OR REPLACE INTO scheduled_deletions (chat_id, message_id, msg_type, delete_at, created_at)
 		VALUES (?, ?, ?, ?, ?);
 	`
+	unlock := s.lockSQLWrite()
 	_, err := db.Exec(query, chatID, messageID, msgType, deleteAt, now)
+	unlock()
 	if err != nil {
 		s.logger.Error("failed to persist scheduled deletion",
 			"chat_id", chatID,
@@ -257,7 +275,9 @@ func (s *Service) TrackSentMessage(chatID int64, messageID int32, msgType string
 		INSERT OR IGNORE INTO sent_messages (chat_id, message_id, msg_type, sent_at)
 		VALUES (?, ?, ?, ?);
 	`
+	unlock := s.lockSQLWrite()
 	_, err := db.Exec(query, chatID, messageID, msgType, time.Now())
+	unlock()
 	return err
 }
 
@@ -387,10 +407,12 @@ func (s *Service) RunWeeklyTrash(ctx context.Context) (int64, error) {
 	}
 
 	// Purge any remaining expired records past the cutoff
+	unlock := s.lockSQLWrite()
 	_, _ = db.ExecContext(ctx, "DELETE FROM sent_messages WHERE sent_at <= ?;", cutoff)
 
 	// Safety cap: keep at most 20,000 newest records to strictly prevent multi-gigabyte disk bloat over days
 	_, _ = db.ExecContext(ctx, "DELETE FROM sent_messages WHERE id NOT IN (SELECT id FROM sent_messages ORDER BY id DESC LIMIT 20000);")
+	unlock()
 
 	s.mu.Lock()
 	s.lastTrash = time.Now()
@@ -531,7 +553,9 @@ func (s *Service) processScheduledDeletions(ctx context.Context) (int64, error) 
 			args = append(args, it.ChatID, it.MessageID)
 		}
 		b.WriteString(");")
+		unlock := s.lockSQLWrite()
 		_, _ = db.ExecContext(ctx, b.String(), args...)
+		unlock()
 	}
 
 	s.logger.Debug("processed expired scheduled deletions", "count", len(items))
@@ -555,7 +579,9 @@ func (s *Service) deleteScheduledRecords(ids []int64) {
 	}
 
 	query := fmt.Sprintf("DELETE FROM scheduled_deletions WHERE id IN (%s);", strings.Join(placeholders, ","))
+	unlock := s.lockSQLWrite()
 	_, _ = db.Exec(query, args...)
+	unlock()
 }
 
 func (s *Service) deleteSentMessageRecords(ids []int64) {
@@ -575,7 +601,9 @@ func (s *Service) deleteSentMessageRecords(ids []int64) {
 	}
 
 	query := fmt.Sprintf("DELETE FROM sent_messages WHERE id IN (%s);", strings.Join(placeholders, ","))
+	unlock := s.lockSQLWrite()
 	_, _ = db.Exec(query, args...)
+	unlock()
 }
 
 func (s *Service) loadSettings(ctx context.Context) {
@@ -631,7 +659,9 @@ func (s *Service) saveSetting(ctx context.Context, key, val string) error {
 		INSERT OR REPLACE INTO autodelete_settings (key, value, updated_at)
 		VALUES (?, ?, ?);
 	`
+	unlock := s.lockSQLWrite()
 	_, err := db.ExecContext(ctx, query, key, val, time.Now())
+	unlock()
 	return err
 }
 

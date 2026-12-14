@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/amarnathcjd/gogram/telegram"
@@ -18,12 +19,103 @@ import (
 
 // Plugin implements the /start command plugin and interactive menu navigation.
 type Plugin struct {
-	appCtx *plugins.AppContext
+	appCtx               *plugins.AppContext
+	startPicMu           sync.RWMutex
+	cachedStartPicSource string
+	cachedStartPicFileID string
 }
 
 // New creates a new start plugin instance.
 func New(appCtx *plugins.AppContext) *Plugin {
 	return &Plugin{appCtx: appCtx}
+}
+
+func (p *Plugin) getCachedStartPicMedia(source string) any {
+	if p == nil || source == "" {
+		return nil
+	}
+	p.startPicMu.RLock()
+	cachedSrc := p.cachedStartPicSource
+	cachedFID := p.cachedStartPicFileID
+	p.startPicMu.RUnlock()
+
+	if cachedSrc != source || cachedFID == "" {
+		return nil
+	}
+	media, err := delivery.ResolveInputMedia(cachedFID, "")
+	if err != nil || media == nil {
+		return nil
+	}
+	return media
+}
+
+func (p *Plugin) storeCachedStartPicMedia(source string, sent *telegram.NewMessage) {
+	if p == nil || source == "" || sent == nil {
+		return
+	}
+	rawMedia := sent.Media()
+	if rawMedia == nil {
+		return
+	}
+	fid := telegram.PackBotFileID(rawMedia)
+	if fid == "" {
+		return
+	}
+	if _, err := delivery.ResolveInputMedia(fid, ""); err != nil {
+		return
+	}
+	p.startPicMu.Lock()
+	p.cachedStartPicSource = source
+	p.cachedStartPicFileID = fid
+	p.startPicMu.Unlock()
+}
+
+func (p *Plugin) clearCachedStartPicMedia(source string) {
+	if p == nil {
+		return
+	}
+	p.startPicMu.Lock()
+	if p.cachedStartPicSource == source {
+		p.cachedStartPicSource = ""
+		p.cachedStartPicFileID = ""
+	}
+	p.startPicMu.Unlock()
+}
+
+func (p *Plugin) persistUserAsync(userID int64, user *telegram.UserObj) {
+	if userID <= 0 || p == nil || p.appCtx == nil || p.appCtx.DB == nil || p.appCtx.DB.UserRepo() == nil {
+		return
+	}
+	userName := ""
+	if user != nil {
+		userName = user.FirstName
+		if user.LastName != "" {
+			userName = strings.TrimSpace(userName + " " + user.LastName)
+		}
+	}
+	if userName == "" {
+		userName = "User"
+	}
+	repo := p.appCtx.DB.UserRepo()
+	go func(id int64, name string) {
+		defer func() { _ = recover() }()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = repo.AddUser(ctx, id, name)
+	}(userID, userName)
+}
+
+func (p *Plugin) persistGroupAsync(chatID int64, chatTitle string) {
+	if chatID == 0 || p == nil || p.appCtx == nil || p.appCtx.DB == nil || p.appCtx.DB.GroupRepo() == nil {
+		return
+	}
+	repo := p.appCtx.DB.GroupRepo()
+	go func(id int64, title string) {
+		defer func() { _ = recover() }()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = repo.AddGroup(ctx, id, title)
+	}(chatID, chatTitle)
 }
 
 // Name returns the unique plugin name.
@@ -235,9 +327,7 @@ func (p *Plugin) HandleStart(m *telegram.NewMessage) error {
 		} else if m.Chat != nil && m.Chat.Title != "" {
 			chatTitle = m.Chat.Title
 		}
-		if p.appCtx != nil && p.appCtx.DB != nil && p.appCtx.DB.GroupRepo() != nil {
-			_ = p.appCtx.DB.GroupRepo().AddGroup(context.Background(), m.ChatID(), chatTitle)
-		}
+		p.persistGroupAsync(m.ChatID(), chatTitle)
 		escapedTitle := commands.EscapeHTML(chatTitle)
 		text := fmt.Sprintf(
 			"👋 <b>Hey there!</b>\n\n"+
@@ -255,6 +345,13 @@ func (p *Plugin) HandleStart(m *telegram.NewMessage) error {
 			ParseMode:   "html",
 			ReplyMarkup: replyMarkup,
 		})
+		if err != nil && isPeerCacheError(err) {
+			plugins.RefreshPeerCache(m)
+			_, err = m.Reply(text, &telegram.SendOptions{
+				ParseMode:   "html",
+				ReplyMarkup: replyMarkup,
+			})
+		}
 		return err
 	}
 
@@ -276,24 +373,7 @@ func (p *Plugin) HandleStart(m *telegram.NewMessage) error {
 		}
 	}
 
-	if privateUserID != 0 && p.appCtx != nil && p.appCtx.DB != nil && p.appCtx.DB.UserRepo() != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		exists, err := p.appCtx.DB.UserRepo().IsUserExist(ctx, privateUserID)
-		if err == nil && !exists {
-			userName := ""
-			if user != nil {
-				userName = user.FirstName
-				if user.LastName != "" {
-					userName = strings.TrimSpace(userName + " " + user.LastName)
-				}
-			}
-			if userName == "" {
-				userName = "User"
-			}
-			_ = p.appCtx.DB.UserRepo().AddUser(ctx, privateUserID, userName)
-		}
-		cancel()
-	}
+	p.persistUserAsync(privateUserID, user)
 
 	args := strings.Fields(m.Text())
 	payloadRes := commands.ValidateStartPayload(args)
@@ -546,6 +626,24 @@ func (p *Plugin) HandleStart(m *telegram.NewMessage) error {
 	// Standard private welcome with 3 buttons: Add Me To Group, Help, About
 	welcomeText, replyMarkup := p.buildWelcomeContent(user, botUsername)
 
+	sentMsg, err := p.sendWelcomeReply(m, privateUserID, welcomeText, replyMarkup)
+	if err == nil && sentMsg != nil && p.appCtx != nil && p.appCtx.AutoDelete != nil {
+		_ = p.appCtx.AutoDelete.TrackSentMessage(sentMsg.ChatID(), sentMsg.ID, "start")
+	}
+	return err
+}
+
+func isPeerCacheError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "missing from cache") ||
+		strings.Contains(msg, "PEER_ID_INVALID") ||
+		strings.Contains(msg, "USER_ID_INVALID")
+}
+
+func (p *Plugin) resolveStartPicSource() string {
 	startPic := ""
 	if p.appCtx != nil && p.appCtx.Config != nil && p.appCtx.Config.StartPic != "" {
 		startPic = p.appCtx.Config.StartPic
@@ -555,32 +653,99 @@ func (p *Plugin) HandleStart(m *telegram.NewMessage) error {
 			startPic = "assets/start.jpg"
 		}
 	}
+	return startPic
+}
 
+func (p *Plugin) sendWelcomeReply(m *telegram.NewMessage, privateUserID int64, welcomeText string, replyMarkup *telegram.ReplyInlineMarkup) (*telegram.NewMessage, error) {
+	startPic := p.resolveStartPicSource()
 	var sentMsg *telegram.NewMessage
 	var err error
-	if startPic != "" {
-		sentMsg, err = m.ReplyMedia(startPic, &telegram.MediaOptions{
+	peerRefreshed := false
+
+	tryMedia := func(markup *telegram.ReplyInlineMarkup) (*telegram.NewMessage, error) {
+		if startPic == "" {
+			return nil, errors.New("no start pic")
+		}
+		opts := &telegram.MediaOptions{
 			Caption:     welcomeText,
 			ParseMode:   "html",
-			ReplyMarkup: replyMarkup,
-		})
+			ReplyMarkup: markup,
+		}
+		if cached := p.getCachedStartPicMedia(startPic); cached != nil {
+			msg, mErr := m.ReplyMedia(cached, opts)
+			if mErr == nil && msg != nil {
+				return msg, nil
+			}
+			if isPeerCacheError(mErr) && !peerRefreshed {
+				peerRefreshed = true
+				plugins.RefreshPeerCache(m)
+				msg, mErr = m.ReplyMedia(cached, opts)
+				if mErr == nil && msg != nil {
+					return msg, nil
+				}
+			}
+			if !isPeerCacheError(mErr) {
+				p.clearCachedStartPicMedia(startPic)
+			}
+		}
+
+		msg, mErr := m.ReplyMedia(startPic, opts)
+		if mErr != nil && isPeerCacheError(mErr) && !peerRefreshed {
+			peerRefreshed = true
+			plugins.RefreshPeerCache(m)
+			msg, mErr = m.ReplyMedia(startPic, opts)
+		}
+		if mErr == nil && msg != nil {
+			p.storeCachedStartPicMedia(startPic, msg)
+		}
+		return msg, mErr
 	}
+
+	if startPic != "" {
+		sentMsg, err = tryMedia(replyMarkup)
+		if err != nil && (strings.Contains(err.Error(), "BUTTON_URL_INVALID") || strings.Contains(err.Error(), "BUTTON_DATA_INVALID")) {
+			sentMsg, err = tryMedia(nil)
+		}
+	}
+
 	if err != nil || sentMsg == nil {
 		sentMsg, err = m.Reply(welcomeText, &telegram.SendOptions{
 			ParseMode:   "html",
 			ReplyMarkup: replyMarkup,
 		})
+		if err != nil && isPeerCacheError(err) && !peerRefreshed {
+			peerRefreshed = true
+			plugins.RefreshPeerCache(m)
+			sentMsg, err = m.Reply(welcomeText, &telegram.SendOptions{
+				ParseMode:   "html",
+				ReplyMarkup: replyMarkup,
+			})
+		}
 	}
-	if err != nil && m.Client != nil && m.Peer != nil {
-		sentMsg, err = m.Client.SendMessage(m.Peer, welcomeText, &telegram.SendOptions{
-			ParseMode:   "html",
-			ReplyMarkup: replyMarkup,
-		})
+
+	if (err != nil || sentMsg == nil) && m.Client != nil {
+		var targetPeer any
+		if m.Peer != nil {
+			targetPeer = m.Peer
+		} else if privateUserID != 0 {
+			targetPeer = privateUserID
+		} else if m.ChatID() != 0 {
+			targetPeer = m.ChatID()
+		}
+		if targetPeer != nil {
+			sentMsg, err = m.Client.SendMessage(targetPeer, welcomeText, &telegram.SendOptions{
+				ParseMode:   "html",
+				ReplyMarkup: replyMarkup,
+			})
+			if err != nil && (strings.Contains(err.Error(), "BUTTON_URL_INVALID") || strings.Contains(err.Error(), "BUTTON_DATA_INVALID")) {
+				sentMsg, err = m.Client.SendMessage(targetPeer, welcomeText, &telegram.SendOptions{
+					ParseMode: "html",
+				})
+			}
+		}
 	}
-	if err == nil && sentMsg != nil && p.appCtx != nil && p.appCtx.AutoDelete != nil {
-		_ = p.appCtx.AutoDelete.TrackSentMessage(sentMsg.ChatID(), sentMsg.ID, "start")
-	}
-	return err
+
+	return sentMsg, err
 }
 
 // FormatBatchStartedText constructs the initial temporary status message text.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -16,6 +17,22 @@ type SQLProvider func() *sql.DB
 type SQLRepository struct {
 	dbProvider SQLProvider
 	staticDB   *sql.DB
+	writeMu    *sync.Mutex
+}
+
+// SetWriteLock configures a shared SQLite write mutex.
+func (r *SQLRepository) SetWriteLock(mu *sync.Mutex) {
+	if r != nil {
+		r.writeMu = mu
+	}
+}
+
+func (r *SQLRepository) lockWrite() func() {
+	if r != nil && r.writeMu != nil {
+		r.writeMu.Lock()
+		return r.writeMu.Unlock
+	}
+	return func() {}
 }
 
 // NewSQLRepository creates a new SQLRepository with a dynamic dbProvider.
@@ -64,6 +81,9 @@ func (r *SQLRepository) SaveMetadata(ctx context.Context, meta *BatchMetadata) e
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`
 
+	unlock := r.lockWrite()
+	defer unlock()
+
 	_, err := d.ExecContext(ctx, query,
 		meta.BatchID,
 		meta.BatchName,
@@ -110,6 +130,9 @@ func (r *SQLRepository) SaveItem(ctx context.Context, item *BatchItem) error {
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`
 
+	unlock := r.lockWrite()
+	defer unlock()
+
 	_, err := d.ExecContext(ctx, query,
 		item.BatchID,
 		item.Sequence,
@@ -140,6 +163,9 @@ func (r *SQLRepository) SaveItems(ctx context.Context, items []*BatchItem) error
 	if d == nil {
 		return errors.New("sqlite database unavailable")
 	}
+
+	unlock := r.lockWrite()
+	defer unlock()
 
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
@@ -478,6 +504,9 @@ func (r *SQLRepository) DeleteBatch(ctx context.Context, batchID string) error {
 		return errors.New("sqlite database unavailable")
 	}
 
+	unlock := r.lockWrite()
+	defer unlock()
+
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed beginning delete transaction: %w", err)
@@ -501,6 +530,9 @@ func (r *SQLRepository) SyncFromMongo(ctx context.Context, metas []*BatchMetadat
 	if d == nil {
 		return errors.New("sqlite database unavailable")
 	}
+
+	unlock := r.lockWrite()
+	defer unlock()
 
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {

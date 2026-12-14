@@ -1,6 +1,7 @@
 package start
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -183,6 +184,47 @@ func TestBatchDelivery_Formatting_PartialFailure(t *testing.T) {
 	}
 }
 
+func TestStartPlugin_StartPicCacheAndPeerErrorHelpers(t *testing.T) {
+	p := New(&plugins.AppContext{})
+
+	if !isPeerCacheError(errors.New("sendMedia: missing from cache")) {
+		t.Errorf("expected missing from cache to be recognized as peer cache error")
+	}
+	if !isPeerCacheError(errors.New("PEER_ID_INVALID")) {
+		t.Errorf("expected PEER_ID_INVALID to be recognized as peer cache error")
+	}
+	if isPeerCacheError(errors.New("FLOOD_WAIT_10")) {
+		t.Errorf("did not expect FLOOD_WAIT_10 to be classified as peer cache error")
+	}
+
+	// Verify startPic cache round-trip using a synthetic Telegram PhotoObj
+	fid := telegram.PackBotFileID(&telegram.PhotoObj{
+		ID:         987654321,
+		AccessHash: 1122334455,
+		DcID:       2,
+	})
+	if fid == "" {
+		t.Skip("PackBotFileID returned empty for synthetic PhotoObj")
+	}
+
+	p.startPicMu.Lock()
+	p.cachedStartPicSource = "assets/start.jpg"
+	p.cachedStartPicFileID = fid
+	p.startPicMu.Unlock()
+
+	if cached := p.getCachedStartPicMedia("assets/start.jpg"); cached == nil {
+		t.Errorf("expected cached media for matching startPic source")
+	}
+	if cached := p.getCachedStartPicMedia("https://example.com/other.jpg"); cached != nil {
+		t.Errorf("expected nil cached media when startPic source changed")
+	}
+
+	p.clearCachedStartPicMedia("assets/start.jpg")
+	if cached := p.getCachedStartPicMedia("assets/start.jpg"); cached != nil {
+		t.Errorf("expected cached media to be cleared")
+	}
+}
+
 func TestBatchDelivery_Formatting_AllFailure(t *testing.T) {
 	text := FormatBatchCompleteText("Somante Krithavu", 0, 7)
 	if !strings.Contains(text, "⚠️ <b>Batch Delivery Completed with Errors</b>") {
@@ -196,5 +238,46 @@ func TestBatchDelivery_Formatting_AllFailure(t *testing.T) {
 	}
 	if !strings.Contains(text, "📁 <b>Total:</b> 7 items") {
 		t.Errorf("expected '📁 <b>Total:</b> 7 items', got:\n%s", text)
+	}
+}
+
+func TestStartPlugin_StartPicCacheAndPeerErrorHelpers(t *testing.T) {
+	p := New(&plugins.AppContext{})
+
+	if !isPeerCacheError(errors.New("sendMedia: missing from cache")) {
+		t.Errorf("expected missing from cache to be recognized as peer cache error")
+	}
+	if !isPeerCacheError(errors.New("PEER_ID_INVALID")) {
+		t.Errorf("expected PEER_ID_INVALID to be recognized as peer cache error")
+	}
+	if isPeerCacheError(errors.New("FLOOD_WAIT_10")) {
+		t.Errorf("did not expect FLOOD_WAIT_10 to be classified as peer cache error")
+	}
+
+	// Verify startPic cache round-trip using a synthetic Telegram PhotoObj
+	fid := telegram.PackBotFileID(&telegram.PhotoObj{
+		ID:         987654321,
+		AccessHash: 1122334455,
+		DcID:       2,
+	})
+	if fid == "" {
+		t.Skip("PackBotFileID returned empty for synthetic PhotoObj")
+	}
+
+	p.startPicMu.Lock()
+	p.cachedStartPicSource = "assets/start.jpg"
+	p.cachedStartPicFileID = fid
+	p.startPicMu.Unlock()
+
+	if cached := p.getCachedStartPicMedia("assets/start.jpg"); cached == nil {
+		t.Errorf("expected cached media for matching startPic source")
+	}
+	if cached := p.getCachedStartPicMedia("https://example.com/other.jpg"); cached != nil {
+		t.Errorf("expected nil cached media when startPic source changed")
+	}
+
+	p.clearCachedStartPicMedia("assets/start.jpg")
+	if cached := p.getCachedStartPicMedia("assets/start.jpg"); cached != nil {
+		t.Errorf("expected cached media to be cleared")
 	}
 }

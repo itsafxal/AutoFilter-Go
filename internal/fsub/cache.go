@@ -2,21 +2,23 @@ package fsub
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"time"
+
+	"github.com/itsafxal/AutoFilter-Go/internal/cache"
 )
 
-type cacheEntry struct {
-	isMember bool
-	expireAt time.Time
+const maxMembershipCacheEntries = 20000
+
+type fsubKey struct {
+	userID    int64
+	channelID int64
 }
 
-// MembershipCache provides a short-lived TTL cache for channel membership status.
-// Prevents Telegram GetParticipant flood limits while reacting quickly to status changes.
+// MembershipCache provides a bounded, short-lived TTL+LRU cache for channel membership status.
+// Prevents Telegram GetParticipant flood limits while reacting quickly to status changes and capping memory.
 type MembershipCache struct {
-	mu          sync.RWMutex
-	cache       map[string]cacheEntry
+	cache       *cache.Cache[fsubKey, bool]
 	positiveTTL time.Duration
 	negativeTTL time.Duration
 }
@@ -30,74 +32,48 @@ func NewMembershipCache(positiveTTL, negativeTTL time.Duration) *MembershipCache
 		negativeTTL = 8 * time.Second
 	}
 	return &MembershipCache{
-		cache:       make(map[string]cacheEntry),
+		cache:       cache.New[fsubKey, bool](maxMembershipCacheEntries, positiveTTL),
 		positiveTTL: positiveTTL,
 		negativeTTL: negativeTTL,
 	}
 }
 
-func cacheKey(userID, channelID int64) string {
-	return fmt.Sprintf("%d:%d", userID, channelID)
-}
-
 // Get checks if membership status is cached and not expired.
 func (c *MembershipCache) Get(userID, channelID int64) (bool, bool) {
-	if userID == 0 || channelID == 0 {
+	if c == nil || c.cache == nil || userID == 0 || channelID == 0 {
 		return false, false
 	}
-	c.mu.RLock()
-	entry, exists := c.cache[cacheKey(userID, channelID)]
-	c.mu.RUnlock()
-
-	if !exists {
-		return false, false
-	}
-
-	if time.Now().After(entry.expireAt) {
-		c.mu.Lock()
-		delete(c.cache, cacheKey(userID, channelID))
-		c.mu.Unlock()
-		return false, false
-	}
-
-	return entry.isMember, true
+	return c.cache.Get(fsubKey{userID: userID, channelID: channelID})
 }
 
 // Set stores membership status with appropriate TTL.
 func (c *MembershipCache) Set(userID, channelID int64, isMember bool) {
-	if userID == 0 || channelID == 0 {
+	if c == nil || c.cache == nil || userID == 0 || channelID == 0 {
 		return
 	}
 	ttl := c.negativeTTL
 	if isMember {
 		ttl = c.positiveTTL
 	}
-
-	c.mu.Lock()
-	c.cache[cacheKey(userID, channelID)] = cacheEntry{
-		isMember: isMember,
-		expireAt: time.Now().Add(ttl),
-	}
-	c.mu.Unlock()
+	c.cache.SetWithTTL(fsubKey{userID: userID, channelID: channelID}, isMember, ttl)
 }
 
 // Invalidate clears cache entries for a user.
 func (c *MembershipCache) Invalidate(userID int64, channelIDs ...int64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	if c == nil || c.cache == nil {
+		return
+	}
 
 	if len(channelIDs) > 0 {
 		for _, cid := range channelIDs {
-			delete(c.cache, cacheKey(userID, cid))
+			c.cache.Delete(fsubKey{userID: userID, channelID: cid})
 		}
-	} else {
-		prefix := fmt.Sprintf("%d:", userID)
-		for k := range c.cache {
-			if len(k) >= len(prefix) && k[:len(prefix)] == prefix {
-				delete(c.cache, k)
-			}
-		}
+		return
 	}
+
+	c.cache.DeleteFunc(func(k fsubKey, _ bool) bool {
+		return k.userID == userID
+	})
 }
 
 // TaskTracker coordinates active background FSub check loops per user.

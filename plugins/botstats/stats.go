@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime"
 	"time"
 
 	"github.com/amarnathcjd/gogram/telegram"
@@ -34,6 +35,9 @@ type BotStats struct {
 	SQLSizeMB  float64
 	DB2Blocked bool
 	DB3Blocked bool
+	MemAllocMB float64
+	MemSysMB   float64
+	Goroutines int
 }
 
 // Plugin implements the /stats and /status command plugin.
@@ -93,7 +97,7 @@ func FormatStatsMessage(stats BotStats) string {
 		db3Extra = " ⚠️ [FULL]"
 	}
 
-	return fmt.Sprintf(
+	base := fmt.Sprintf(
 		"📈 𝐁𝐨𝐭 𝐒𝐭𝐚𝐭𝐢𝐬𝐭𝐢𝐜𝐬 𝐎𝐯𝐞𝐫𝐯𝐢𝐞𝐰 📊\n\n"+
 			"📚 𝐓𝐨𝐭𝐚𝐥 𝐅𝐢𝐥𝐞𝐬: %d\n"+
 			"👥 𝐓𝐨𝐭𝐚𝐥 𝐔𝐬𝐞𝐫𝐬: %d\n"+
@@ -113,10 +117,30 @@ func FormatStatsMessage(stats BotStats) string {
 		db3Extra,
 		stats.SQLSizeMB,
 	)
+
+	if stats.MemAllocMB > 0 || stats.Goroutines > 0 {
+		base += fmt.Sprintf(
+			"\n\n⚙️ 𝐑𝐮𝐧𝐭𝐢𝐦𝐞:\n"+
+				"• 𝐑𝐀𝐌 (𝐇𝐞𝐚𝐩/𝐒𝐲𝐬): %.1f / %.1f 𝐌𝐁\n"+
+				"• 𝐆𝐨𝐫𝐨𝐮𝐭𝐢𝐧𝐞𝐬: %d",
+			stats.MemAllocMB,
+			stats.MemSysMB,
+			stats.Goroutines,
+		)
+	}
+
+	return base
 }
 
 func (p *Plugin) gatherStats(ctx context.Context) BotStats {
 	var stats BotStats
+
+	var memStats runtime.MemStats
+	runtime.ReadMemStats(&memStats)
+	stats.MemAllocMB = float64(memStats.Alloc) / (1024.0 * 1024.0)
+	stats.MemSysMB = float64(memStats.Sys) / (1024.0 * 1024.0)
+	stats.Goroutines = runtime.NumGoroutine()
+
 	if p.appCtx == nil || p.appCtx.DB == nil {
 		return stats
 	}
