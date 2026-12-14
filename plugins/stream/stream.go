@@ -32,7 +32,7 @@ func (p *Plugin) Commands() []plugins.CommandDefinition {
 	return []plugins.CommandDefinition{
 		{
 			Name:        "fastdl",
-			Aliases:     []string{"link", "dl", "fastdownload", "stream"},
+			Aliases:     []string{"dl", "fastdownload", "stream"},
 			Description: "Generate high-speed direct download link for a file",
 			Usage:       "/fastdl <file_id> (or reply to a file with /fastdl)",
 			Category:    "File & Media",
