@@ -272,7 +272,7 @@ func (p *Plugin) deliverCallbackFile(cb *telegram.CallbackQuery, userID int64, f
 		}
 	}
 
-	var recipientPeer any
+	var recipientPeer telegram.InputPeer
 	if cb.Sender != nil && cb.Sender.ID != 0 {
 		recipientPeer = &telegram.InputPeerUser{
 			UserID:     cb.Sender.ID,

@@ -567,7 +567,7 @@ func (p *Plugin) HandleStart(m *telegram.NewMessage) error {
 					}
 				}
 
-				var recipientPeer any = m.Peer
+				var recipientPeer telegram.InputPeer = m.Peer
 				if recipientPeer == nil && user != nil && user.ID != 0 {
 					recipientPeer = &telegram.InputPeerUser{
 						UserID:     user.ID,
