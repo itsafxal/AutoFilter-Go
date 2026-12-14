@@ -359,7 +359,7 @@ func (s *Service) executeSearch(ctx context.Context, query, searchTitle, norm, c
 
 	// 4. Fallback to authoritative MongoDB media shards if SQLite returned no matches
 	// OR while initial background sync is still populating SQLite.
-	syncIncomplete := s.dbManager != nil && !s.dbManager.IsSyncComplete()
+	syncIncomplete := s.dbManager != nil && !s.dbManager.IsSyncDone()
 	if (len(matchedFiles) == 0 || (syncIncomplete && len(matchedFiles) < limit)) && s.dbManager != nil && s.dbManager.MongoMediaRepo() != nil {
 		mongoDocs, mErr := s.dbManager.MongoMediaRepo().Search(ctx, searchTitle, 100)
 		if (mErr != nil || len(mongoDocs) == 0) && searchTitle != query {
