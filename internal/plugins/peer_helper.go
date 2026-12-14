@@ -49,8 +49,13 @@ func RefreshPeerCache(m *telegram.NewMessage) bool {
 	pts := client.ExportPts()
 	if pts > 0 {
 		_, _ = client.GetDifference(pts, 100)
-	} else if state, err := client.UpdatesGetState(); err == nil && state != nil {
-		_, _ = client.GetDifference(state.Pts, 100)
+	} else if state, err := client.UpdatesGetState(); err == nil && state != nil && state.Pts > 0 {
+		// Fetch slightly before current Pts so the active update's user/peer is included in the diff.
+		diffPts := state.Pts - 25
+		if diffPts < 1 {
+			diffPts = 1
+		}
+		_, _ = client.GetDifference(diffPts, 100)
 	}
 
 	if targetID != 0 {
@@ -88,10 +93,10 @@ func EnsurePeerCached(m *telegram.NewMessage, timeout time.Duration) bool {
 		return true
 	}
 
-	// Poll briefly for Gogram's background fetchPeersBeforeUpdate to finish without stalling for 2s.
+	// Poll briefly for Gogram's background fetchPeersBeforeUpdate to finish before forcing GetDifference.
 	pollWindow := timeout
-	if pollWindow > 600*time.Millisecond {
-		pollWindow = 600 * time.Millisecond
+	if pollWindow > 1000*time.Millisecond {
+		pollWindow = 1000 * time.Millisecond
 	}
 	deadline := time.Now().Add(pollWindow)
 	for time.Now().Before(deadline) {
@@ -162,6 +167,11 @@ func HydrateMessage(m *telegram.NewMessage, targetID int64) {
 	if m.Peer == nil && m.IsPrivate() {
 		if peerUser, err := client.GetPeerUser(targetID); err == nil && peerUser != nil {
 			m.Peer = peerUser
+		} else if m.Sender != nil && m.Sender.ID != 0 {
+			m.Peer = &telegram.InputPeerUser{
+				UserID:     m.Sender.ID,
+				AccessHash: m.Sender.AccessHash,
+			}
 		}
 	}
 

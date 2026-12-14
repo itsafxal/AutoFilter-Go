@@ -60,13 +60,6 @@ func NewServiceWithRepos(mongoRepo *MongoRepository, sqlRepo *SQLRepository, log
 	}
 }
 
-// SetWriteLock configures a shared SQLite write mutex on the underlying SQL repository.
-func (s *Service) SetWriteLock(mu *sync.Mutex) {
-	if s != nil && s.sqlRepo != nil {
-		s.sqlRepo.SetWriteLock(mu)
-	}
-}
-
 // Init performs startup initialization:
 // 1. Verifies MongoDB indexes.
 // 2. Synchronizes all authoritative MongoDB Global Filters into SQLite.

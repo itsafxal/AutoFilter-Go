@@ -283,11 +283,23 @@ func (r *Registry) wrapMessageHandler(mh MessageDefinition) HandlerFunc {
 	}
 }
 
-// wrapCallbackHandler wraps a callback handler with panic recovery and structured logging.
+// wrapCallbackHandler wraps a callback handler with peer cache warmup, panic recovery, and structured logging.
 func (r *Registry) wrapCallbackHandler(cb CallbackDefinition) CallbackHandlerFunc {
 	return func(query *telegram.CallbackQuery) (err error) {
 		if query == nil {
 			return nil
+		}
+		if query.Client != nil && query.SenderID != 0 && !query.Client.IdInCache(query.SenderID) {
+			pts := query.Client.ExportPts()
+			if pts > 0 {
+				_, _ = query.Client.GetDifference(pts, 100)
+			} else if st, sErr := query.Client.UpdatesGetState(); sErr == nil && st != nil && st.Pts > 0 {
+				diffPts := st.Pts - 25
+				if diffPts < 1 {
+					diffPts = 1
+				}
+				_, _ = query.Client.GetDifference(diffPts, 100)
+			}
 		}
 		defer func() {
 			if rec := recover(); rec != nil {

@@ -388,61 +388,96 @@ func (s *Service) Deliver(ctx context.Context, chatID int64, identifier string, 
 		targetPeer = opts.RecipientPeer
 	}
 
+	activeOpts := mediaOpts
+
 	// 8. Dispatch to appropriate Telegram send method with video fallback
 	switch mediaType {
 	case "video":
 		methodUsed = "SendVideo"
-		sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, mediaOpts)
+		sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, activeOpts)
 		// If SendVideo failed due to video container format incompatibility, fallback to SendDocument
 		if err != nil && isBadMediaRequest(err) {
 			s.logger.Warn("sendVideo failed with format constraint, falling back to sendDocument", "error", err)
 			methodUsed = "SendDocument"
-			fallbackOpts := *mediaOpts
-			fallbackOpts.ForceDocument = true
-			sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, &fallbackOpts)
+			docOpts := *mediaOpts
+			docOpts.ForceDocument = true
+			activeOpts = &docOpts
+			sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, activeOpts)
 		}
 
 	case "audio":
 		methodUsed = "SendAudio"
-		sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, mediaOpts)
+		sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, activeOpts)
 
 	case "photo":
 		methodUsed = "SendPhoto"
-		sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, mediaOpts)
+		sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, activeOpts)
 
 	case "animation":
 		methodUsed = "SendAnimation"
-		sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, mediaOpts)
+		sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, activeOpts)
 
 	case "voice":
 		methodUsed = "SendVoice"
-		sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, mediaOpts)
+		sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, activeOpts)
 
 	default: // "document" or unspecified
 		methodUsed = "SendDocument"
 		docOpts := *mediaOpts
 		docOpts.ForceDocument = true
-		sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, &docOpts)
+		activeOpts = &docOpts
+		sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, activeOpts)
+	}
+
+	// If rejected because peer is missing from cache, hydrate peer state & retry immediately
+	if err != nil && strings.Contains(err.Error(), "missing from cache") {
+		s.logger.Warn("sendMedia failed with missing from cache, hydrating peer and retrying", "chat_id", chatID, "error", err)
+		if client, ok := sender.(*telegram.Client); ok {
+			pts := client.ExportPts()
+			if pts > 0 {
+				_, _ = client.GetDifference(pts, 100)
+			} else if st, sErr := client.UpdatesGetState(); sErr == nil && st != nil && st.Pts > 0 {
+				diffPts := st.Pts - 25
+				if diffPts < 1 {
+					diffPts = 1
+				}
+				_, _ = client.GetDifference(diffPts, 100)
+			}
+			if chatID > 0 {
+				if peerUser, pErr := client.GetPeerUser(chatID); pErr == nil && peerUser != nil {
+					targetPeer = peerUser
+				}
+			}
+			sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, activeOpts)
+		}
+	}
+
+	// If rejected because FileReference expired/invalid, refresh ref or fallback to ResolveBotFileID and retry
+	if err != nil && (isFileRefError(err) || isBadMediaRequest(err)) {
+		s.logger.Warn("sendMedia failed with stale file reference or media error, refreshing and retrying", "chat_id", chatID, "error", err)
+		var retryMedia any
+		if _, rErr := s.RefreshFileRef(ctx, rec.FileID); rErr == nil {
+			if refreshedInput, iErr := ResolveInputMedia(rec.FileID, ""); iErr == nil && refreshedInput != nil {
+				retryMedia = refreshedInput
+			}
+		}
+		if retryMedia == nil {
+			if resolved, bErr := telegram.ResolveBotFileID(rec.FileID); bErr == nil && resolved != nil {
+				retryMedia = resolved
+			}
+		}
+		if retryMedia != nil {
+			mediaToSend = retryMedia
+			sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, activeOpts)
+		}
 	}
 
 	// If Telegram rejected with BUTTON_URL_INVALID or BUTTON_DATA_INVALID, retry without markup to guarantee delivery
 	if err != nil && (strings.Contains(err.Error(), "BUTTON_URL_INVALID") || strings.Contains(err.Error(), "BUTTON_DATA_INVALID")) {
 		s.logger.Warn("sendMedia failed with button error, retrying without replyMarkup", "error", err)
-		fallbackOpts := *mediaOpts
+		fallbackOpts := *activeOpts
 		fallbackOpts.ReplyMarkup = nil
 		sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, &fallbackOpts)
-	}
-
-	// If rejected because peer is missing from cache, sync difference and retry once
-	if err != nil && strings.Contains(err.Error(), "missing from cache") {
-		s.logger.Warn("sendMedia failed with missing from cache, attempting to sync difference and retry", "chat_id", chatID, "error", err)
-		if client, ok := sender.(*telegram.Client); ok {
-			pts := client.ExportPts()
-			if pts > 0 {
-				_, _ = client.GetDifference(pts, 100)
-			}
-			sentMsg, err = sender.SendMedia(targetPeer, mediaToSend, mediaOpts)
-		}
 	}
 
 	// 9. Handle Telegram errors
@@ -556,6 +591,17 @@ func safeIdentifierPrefix(id string) string {
 	return id[:8] + "..."
 }
 
+// isFileRefError checks if Telegram rejected a stale/expired cryptographic file reference.
+func isFileRefError(err error) bool {
+	if err == nil {
+		return false
+	}
+	desc := strings.ToUpper(err.Error())
+	return strings.Contains(desc, "FILE_REFERENCE_EXPIRED") ||
+		strings.Contains(desc, "FILE_REFERENCE_INVALID") ||
+		strings.Contains(desc, "FILE_REFERENCE_EMPTY")
+}
+
 // isBadMediaRequest checks if error is related to incompatible media format.
 func isBadMediaRequest(err error) bool {
 	if err == nil {
@@ -608,8 +654,11 @@ func (s *Service) RefreshFileRef(ctx context.Context, fileID string) (any, error
 			targetChat = s.admins[0]
 		}
 		if targetChat != 0 {
-			mediaToSend, rErr := ResolveInputMedia(rec.FileID, rec.FileRef)
-			if rErr == nil {
+			mediaToSend, rErr := ResolveInputMedia(rec.FileID, "")
+			if rErr != nil || mediaToSend == nil {
+				mediaToSend, rErr = ResolveInputMedia(rec.FileID, rec.FileRef)
+			}
+			if rErr == nil && mediaToSend != nil {
 				sentMsg, sErr := sender.SendMedia(targetChat, mediaToSend, &telegram.MediaOptions{Silent: true})
 				if sErr == nil && sentMsg != nil {
 					// Fetch full message to get DocumentObj

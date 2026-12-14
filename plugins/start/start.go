@@ -567,10 +567,18 @@ func (p *Plugin) HandleStart(m *telegram.NewMessage) error {
 					}
 				}
 
+				var recipientPeer any = m.Peer
+				if recipientPeer == nil && user != nil && user.ID != 0 {
+					recipientPeer = &telegram.InputPeerUser{
+						UserID:     user.ID,
+						AccessHash: user.AccessHash,
+					}
+				}
+
 				opts := delivery.DeliveryOptions{
 					UserID:         userID,
 					ProtectContent: protectContent,
-					RecipientPeer:  m.Peer,
+					RecipientPeer:  recipientPeer,
 				}
 
 				res, err := p.appCtx.Delivery.Deliver(context.Background(), m.ChatID(), fileID, opts)

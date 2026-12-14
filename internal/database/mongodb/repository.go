@@ -679,66 +679,6 @@ func (r *MediaRepository) StreamShardBatches(ctx context.Context, shardIndex int
 	return streamed, nil
 }
 
-// StreamShardBatchesSince streams documents from shardIndex whose `date` >= since,
-// leveraging the {date: -1} index for fast incremental startup synchronization.
-func (r *MediaRepository) StreamShardBatchesSince(ctx context.Context, shardIndex int, since time.Time, batchSize int, callback func(batch []MediaDoc) error) (int64, error) {
-	if r == nil || shardIndex < 0 || shardIndex >= len(r.shards) {
-		return 0, fmt.Errorf("invalid shard index: %d", shardIndex)
-	}
-
-	shard := r.shards[shardIndex]
-	if shard.Col == nil {
-		return 0, fmt.Errorf("shard %s collection is nil", shard.Label)
-	}
-
-	if batchSize <= 0 {
-		batchSize = 2000
-	}
-
-	filter := bson.M{"date": bson.M{"$gte": since}}
-	opts := options.Find().SetBatchSize(int32(batchSize))
-
-	cursor, err := shard.Col.Find(ctx, filter, opts)
-	if err != nil {
-		return 0, fmt.Errorf("failed to open incremental cursor on shard %s (%s): %w", shard.Label, shard.Col.Name(), err)
-	}
-	defer cursor.Close(context.Background())
-
-	var streamed int64
-	batch := make([]MediaDoc, 0, batchSize)
-
-	for cursor.Next(ctx) {
-		var doc MediaDoc
-		if err := cursor.Decode(&doc); err != nil {
-			continue
-		}
-		if doc.FileID == "" {
-			continue
-		}
-		batch = append(batch, doc)
-		if len(batch) >= batchSize {
-			streamed += int64(len(batch))
-			if err := callback(batch); err != nil {
-				return streamed, err
-			}
-			batch = make([]MediaDoc, 0, batchSize)
-		}
-	}
-
-	if len(batch) > 0 {
-		streamed += int64(len(batch))
-		if err := callback(batch); err != nil {
-			return streamed, err
-		}
-	}
-
-	if err := cursor.Err(); err != nil {
-		return streamed, fmt.Errorf("incremental cursor error on shard %s: %w", shard.Label, err)
-	}
-
-	return streamed, nil
-}
-
 // StreamAllDocuments streams all MediaDoc records across all media collections in order to
 // feed the SQLite synchronization engine.
 func (r *MediaRepository) StreamAllDocuments(ctx context.Context, callback func(doc MediaDoc) error) (int64, error) {

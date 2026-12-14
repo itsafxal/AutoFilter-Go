@@ -141,26 +141,26 @@ func (p *Plugin) isMaintenanceMode() bool {
 	return p.appCtx != nil && p.appCtx.Config != nil && p.appCtx.Config.MaintenanceMode
 }
 
-// HandleFileCallback redirects users clicking a file button in a group/channel to private chat.
+// HandleFileCallback delivers files directly when clicked in PM, or redirects group/channel clicks to bot PM deep-link.
 // Format: file#<file_id>
 func (p *Plugin) HandleFileCallback(cb *telegram.CallbackQuery) error {
 	if cb == nil {
 		return nil
 	}
 
+	userID := cb.SenderID
+	if userID == 0 && cb.Sender != nil {
+		userID = cb.Sender.ID
+	}
+
 	if p.isMaintenanceMode() {
-		isAdmin := p.appCtx != nil && p.appCtx.Config != nil && p.appCtx.Config.IsAdmin(cb.SenderID)
+		isAdmin := p.appCtx != nil && p.appCtx.Config != nil && p.appCtx.Config.IsAdmin(userID)
 		if !isAdmin {
 			_, err := cb.Answer("⚠️ Bot is currently under maintenance. Please try again later.", &telegram.CallbackOptions{
 				Alert: true,
 			})
 			return err
 		}
-	}
-
-	botUsername := "bot"
-	if p.appCtx != nil && p.appCtx.BotUser != nil && p.appCtx.BotUser.Username != "" {
-		botUsername = p.appCtx.BotUser.Username
 	}
 
 	data := cb.DataString()
@@ -173,6 +173,17 @@ func (p *Plugin) HandleFileCallback(cb *telegram.CallbackQuery) error {
 	}
 
 	fileID := strings.TrimSpace(parts[1])
+
+	// When tapped directly in Private DM, deliver immediately without an intermediate t.me/?start= redirect
+	// (avoids deep-link client delays and first-tap start/cache glitches).
+	if userID > 0 && cb.GetChatID() == userID && p.appCtx != nil && p.appCtx.Delivery != nil {
+		return p.deliverCallbackFile(cb, userID, fileID, false, true)
+	}
+
+	botUsername := "bot"
+	if p.appCtx != nil && p.appCtx.BotUser != nil && p.appCtx.BotUser.Username != "" {
+		botUsername = p.appCtx.BotUser.Username
+	}
 	startURL := fmt.Sprintf("https://t.me/%s?start=file_%s", botUsername, fileID)
 
 	_, err := cb.Answer("", &telegram.CallbackOptions{
@@ -188,11 +199,12 @@ func (p *Plugin) HandleCheckSubCallback(cb *telegram.CallbackQuery) error {
 		return nil
 	}
 
+	userID := cb.SenderID
+	if userID == 0 && cb.Sender != nil {
+		userID = cb.Sender.ID
+	}
+
 	if p.isMaintenanceMode() {
-		userID := cb.SenderID
-		if userID == 0 && cb.Sender != nil {
-			userID = cb.Sender.ID
-		}
 		isAdmin := p.appCtx != nil && p.appCtx.Config != nil && p.appCtx.Config.IsAdmin(userID)
 		if !isAdmin {
 			_, err := cb.Answer("⚠️ Bot is currently under maintenance. Please try again later.", &telegram.CallbackOptions{
@@ -214,6 +226,10 @@ func (p *Plugin) HandleCheckSubCallback(cb *telegram.CallbackQuery) error {
 	fileID := strings.TrimSpace(parts[1])
 	protectContent := strings.HasPrefix(parts[0], "checksubp")
 
+	return p.deliverCallbackFile(cb, userID, fileID, protectContent, false)
+}
+
+func (p *Plugin) deliverCallbackFile(cb *telegram.CallbackQuery, userID int64, fileID string, protectContent, allowDeepLinkFallback bool) error {
 	if p.appCtx == nil || p.appCtx.Delivery == nil {
 		_, err := cb.Answer("⚠️ Delivery service unavailable", &telegram.CallbackOptions{
 			Alert: true,
@@ -221,13 +237,8 @@ func (p *Plugin) HandleCheckSubCallback(cb *telegram.CallbackQuery) error {
 		return err
 	}
 
-	userID := cb.SenderID
-	if userID == 0 && cb.Sender != nil {
-		userID = cb.Sender.ID
-	}
-
-	// Verify Force Subscribe status matching legacy pm_filter checksub logic
-	if p.appCtx != nil && p.appCtx.FSub != nil {
+	// Verify Force Subscribe status matching legacy pm_filter logic
+	if p.appCtx.FSub != nil && userID > 0 {
 		isAdmin := false
 		if p.appCtx.Config != nil {
 			isAdmin = p.appCtx.Config.IsAdmin(userID) || p.appCtx.Config.IsOwner(userID)
@@ -239,6 +250,14 @@ func (p *Plugin) HandleCheckSubCallback(cb *telegram.CallbackQuery) error {
 			}
 			markup, unjoined := p.appCtx.FSub.BuildDynamicFSubKeyboard(context.Background(), p.appCtx.Client, userID, payload)
 			if len(unjoined) > 0 {
+				if allowDeepLinkFallback && p.appCtx.Client != nil {
+					_, _ = p.appCtx.Client.SendMessage(userID, "<b>Pʟᴇᴀꜱᴇ Jᴏɪɴ Oᴜʀ Cʜᴀɴɴᴇʟs Tᴏ Gᴇᴛ Yᴏᴜʀ Rᴇǫᴜᴇꜱᴛᴇᴅ Mᴏᴠɪᴇ Fɪʟᴇ 🚀</b>", &telegram.SendOptions{
+						ParseMode:   "html",
+						ReplyMarkup: markup,
+					})
+					_, _ = cb.Answer("📢 Please join required channel(s) first!", &telegram.CallbackOptions{Alert: true})
+					return nil
+				}
 				if cb.MessageID != 0 && markup != nil && p.appCtx.Client != nil {
 					_, _ = p.appCtx.Client.EditMessage(cb.GetChatID(), cb.MessageID, "<b>Pʟᴇᴀꜱᴇ Jᴏɪɴ Oᴜʀ Cʜᴀɴɴᴇʟs Tᴏ Gᴇᴛ Yᴏᴜʀ Rᴇǫᴜᴇꜱᴛᴇᴅ Mᴏᴠɪᴇ Fɪʟᴇ 🚀</b>", &telegram.SendOptions{
 						ParseMode:   "html",
@@ -253,15 +272,33 @@ func (p *Plugin) HandleCheckSubCallback(cb *telegram.CallbackQuery) error {
 		}
 	}
 
+	var recipientPeer any
+	if cb.Sender != nil && cb.Sender.ID != 0 {
+		recipientPeer = &telegram.InputPeerUser{
+			UserID:     cb.Sender.ID,
+			AccessHash: cb.Sender.AccessHash,
+		}
+	}
+
 	opts := deliveryCore.DeliveryOptions{
 		UserID:         userID,
 		ProtectContent: protectContent,
+		RecipientPeer:  recipientPeer,
 	}
 
-	_, err := p.appCtx.Delivery.Deliver(context.Background(), userID, fileID, opts)
+	res, err := p.appCtx.Delivery.Deliver(context.Background(), userID, fileID, opts)
 	if err == nil {
+		if res != nil && res.MessageID != 0 && p.appCtx != nil && p.appCtx.AutoDelete != nil {
+			_ = p.appCtx.AutoDelete.ScheduleFileDelete(userID, int32(res.MessageID))
+		}
 		_, answerErr := cb.Answer("✅ Sending file...")
 		return answerErr
+	}
+
+	if allowDeepLinkFallback && errors.Is(err, deliveryCore.ErrBlockedByUser) && p.appCtx.BotUser != nil && p.appCtx.BotUser.Username != "" {
+		startURL := fmt.Sprintf("https://t.me/%s?start=file_%s", p.appCtx.BotUser.Username, fileID)
+		_, aErr := cb.Answer("", &telegram.CallbackOptions{URL: startURL})
+		return aErr
 	}
 
 	alertText := "❌ Failed to deliver file"
